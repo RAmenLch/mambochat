@@ -5,7 +5,7 @@ from typing import Tuple, List, Dict, Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from langchain_core.tools import BaseTool
 
-from backend.schemas.enums import ChatMode, ToolReviewMode, AgentTypeEnum
+from backend.schemas.enums import ToolReviewMode, AgentTypeEnum
 from backend.crud import mcp_crud
 
 # 导入核心层和同级组件
@@ -23,7 +23,7 @@ from backend.services.generation.tools.kb_tool_provider import KBToolProvider
 class ChatBasedReActInitializer(AbstractAgentInitializer):
     """
     基于 Chat 表配置的 ReAct Agent 初始化器。
-    负责提取工具与资源装配逻辑，生成 AgentConfig。
+    负责提取 Chat 表中的工具与资源装配逻辑，生成 AgentConfig。
     """
 
     def __init__(
@@ -36,10 +36,6 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
             enable_resource_merge: bool = False,
             external_tools: Optional[List[BaseTool]] = None
     ):
-        # 前置拦截：为下一阶段独立 Agent 表接入预留空间
-        if getattr(chat, "chatMode", ChatMode.NORMAL.value) == ChatMode.AGENT.value:
-            raise NotImplementedError("当前版本暂不支持基于独立 Agent 表初始化，请期待后续更新。")
-
         self.db = db
         self.chat = chat
         self.thread_id = thread_id
@@ -55,7 +51,7 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
         extended_prompts: List[str] = []
         knowledge_bases = []
 
-        # 1. 资源挂载与分发 (Resource Prompt Merge)
+        # 1. 资源挂载与分发 (从 Chat 表读取 resource_prompt_list)
         if self.enable_resource_merge and self.chat.resource_prompt_list:
             dispatcher = ResourceDispatcher(self.db)
             dispatch_result = await dispatcher.dispatch(self.chat.resource_prompt_list)
@@ -80,7 +76,7 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
                 except (json.JSONDecodeError, TypeError):
                     pass
 
-            # MCP 服务
+            # MCP 服务 (从 Chat 表读取 enabled_mcp_ids)
             mcp_ids = self.chat.enabled_mcp_ids or []
             if mcp_ids:
                 self.providers.append(MCPToolProvider(self.db, mcp_ids))
@@ -91,7 +87,7 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
                     if tool.review_mode == ToolReviewMode.REQUIRE_REVIEW.value:
                         self.hitl_interrupt_on[tool.name] = True
 
-            # Suggest 建议工具
+            # Suggest 建议工具 (从 Chat 的 modelParameters 中读取)
             enable_suggest = params.get("enable_suggest", False)
             if enable_suggest:
                 self.providers.append(SuggestToolProvider(enable_suggest=True))
@@ -108,6 +104,7 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
                 extended_prompts.append(injection)
 
         # 4. 构建 AgentConfig
+        # Chat 模式默认固定使用 REACT 类型的 Agent
         agent_config = AgentConfig(
             agent_type=AgentTypeEnum.REACT,
             tools=all_tools if all_tools else None,
@@ -123,3 +120,4 @@ class ChatBasedReActInitializer(AbstractAgentInitializer):
 
     def get_providers(self) -> List[BaseToolProvider]:
         return self.providers
+
