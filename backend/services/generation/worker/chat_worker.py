@@ -1,34 +1,25 @@
 # backend/services/generation/worker/chat_worker.py
+"""通用 Graph Worker —— 适用于 ReactAgent、Mambo Agent 等不需要 VFS 注入的 Agent 类型。
 
-from typing import AsyncGenerator, Any, Dict, Tuple, List
+DeepAgent 需要 VFS files 注入，请使用 deep_agent_chat_worker.DeepAgentChatWorker。
+"""
+
+from typing import AsyncGenerator, Tuple, List
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, Overwrite
 
 from backend.services.generation.worker.abstract_worker import AbstractGenerateWorker, StreamEvent
-from backend.services.generation.core.llm_io import LLMInput, AgentConfig
+from backend.services.generation.core.llm_io import LLMInput
 from backend.services.generation.graph_builders.factory import GraphBuilderFactory
-from backend.schemas.enums import AgentTypeEnum
 from backend.services.generation.core.llm_io import SummarizationEventInfo
 
 
 class UniversalGraphWorker(AbstractGenerateWorker):
+    """通用 Graph Worker：适用于不需要 VFS 文件注入的 Agent（React / Mambo）。
 
-    def _collect_vfs_files_recursively(self, config: AgentConfig) -> Dict[str, Any]:
-        files = {}
-
-        if config.skills:
-            for skill in config.skills:
-                for file_config in skill.files:
-                    if file_config.content is not None:
-                        virtual_path = f"/skills/{skill.name}/{file_config.file_path}"
-                        files[virtual_path] = {"content": file_config.content, "encoding": "utf-8"}
-
-        if config.sub_configs:
-            for sub_config in config.sub_configs:
-                files.update(self._collect_vfs_files_recursively(sub_config))
-
-        return files
+    DeepAgent 请使用 DeepAgentChatWorker。
+    """
 
     async def generate(
             self,
@@ -51,10 +42,6 @@ class UniversalGraphWorker(AbstractGenerateWorker):
         if llm_input.agent_config.recover_from_error:
             input_data = None
         else:
-            files_to_inject = {}
-            if llm_input.agent_config.agent_type in (AgentTypeEnum.DEEP, AgentTypeEnum.MAMBO):
-                files_to_inject = self._collect_vfs_files_recursively(llm_input.agent_config)
-
             # Clear stale summarization event from previous run (separate super-step, no Overwrite conflict)
             await agent.aupdate_state(thread_config, {"_summarization_event": None})
 
@@ -64,8 +51,6 @@ class UniversalGraphWorker(AbstractGenerateWorker):
             else:
                 messages = self._convert_messages(llm_input.context.messages)
                 input_data = {"messages": Overwrite(value=messages)}
-                if files_to_inject:
-                    input_data["files"] = files_to_inject
 
         async for stream_event in agent.astream(
                 input=input_data,
