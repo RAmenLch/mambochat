@@ -69,6 +69,7 @@
           "!__pycache__/**",
           "!*.pyc",
           "!*.egg-info/**",
+          "!.mambo_versions/**",
           "!data/**",
           "!uploads/**"
         ]

@@ -16,7 +16,8 @@ WORKDIR /app
 # 2.1 安装 Backend 依赖（联网搜索所需 trafilatura 已包含在 pyproject.toml 中）
 COPY backend/pyproject.toml /app/backend/pyproject.toml
 RUN uv pip install --system --no-cache -r /app/backend/pyproject.toml \
-    -i ${PYPI_INDEX_URL}
+    -i ${PYPI_INDEX_URL} \
+    --extra-index-url ${PYPI_EXTRA_URL}
 
 # 3. 复制源代码
 # MCP_SERVER 目录用于用户自行添加 MCP 服务（DDGS 已内化到 backend 中）

@@ -1,53 +1,50 @@
 # CHANGELOG
 
-## [1.4.0] - 2026-11-02
-**生图模型类型与服务商级执行器：把「纯生图接口」接入生图标准**。
+## [1.4.0] - 2026-12-12
+**群组会话正式上线、全链路多后端 AI 生图体系、移动端全面对齐，以及 Mambo Agent 容错与续连能力升级**。
 
-### 🎨 新增生图模型类型（`model_type=image`）
+### 👥 群组会话（Group Chat）
 
-- **模型类型三选一**：会话模型 / 向量模型 / 生图模型。生图模型用于非对话的纯生图，
-  不会出现在会话的模型选择器里，也不能被会话使用（后端双重校验）
-- **服务商级执行器**：新增 `worker_type`：`openai_images` / `openrouter_images`。
-  同一服务商下的多个生图模型共用执行器与 URL，只有 `modelId` 与少量默认参数不同
-    - `openai_images` → `{apiHost}/images/generations`，有参考图时 `/images/edits`（multipart）
-    - `openrouter_images` → `{apiHost}/images`，参考图走 `input_references`
-- **模型能力与默认参数**：`meta_config.image_options`（quality / output_format /
-  aspect_ratio / background / output_compression / seed）、`meta_config.image_capabilities`
-  （拉取模型或检测时回填 `supported_parameters` 描述符，用于参数二次裁剪）
-- **拉取模型自动分流**：生图执行器服务商向 `/images/models`（OpenRouter）或 `/models`
-  取列表，返回的模型默认 `model_type=image`
-- **宽松挂载**：生图模型也可挂在普通对话服务商下，执行器按 `worker_type` / `apiHost`
-  自动推导；推导不出时提示为该模型单独建生图服务商
+- **多智能体邮件协作**：支持在一个群组会话中编排多个 Agent，成员之间通过邮件收发协作推进任务，群组会话标题可自由修改
+- **邮件审核与投递控制**：支持开启邮件审核模式，在关键协作节点由用户审核放行后再投递
+- **邮件附件**：支持成员发信携带附件，也支持用户在群组输入中直接上传附件
+- **复制群聊至此**：支持按轮次截取当前群聊并生成全新副本，方便从任意节点分叉探索不同走向
 
-### 🖼️ 生图配置新增第三后端（`backendType=image_api`）
+### 🎨 全链路多后端 AI 生图体系
 
-- 生图配置页后端类型三选一：MCP 服务 / 对话出图模型 / 生图模型
-- 新增实现类 `ImageApiImageGenStandard`，完整实现生图标准三原语：任务磁盘持久化、
-  逐张并发（n=1 × count）、单张失败重试一次、部分成功仍 `completed`、`wait_timeout`
-  短轮询、24h 清理，与既有 MCP / Chat 模型后端行为一致
-- 「检测」只做 GET 探测（校验 Key、确认模型存在、回填能力），不触发真实生成、不产生费用
-- 参考图完整实现：OpenAI 走 `/images/edits` 多部分上传，OpenRouter 走 `input_references`
+- **三种生图后端统一接入**：生图配置全面支持 **MCP 生图服务**、**对话出图模型** 与 **纯生图模型接口（OpenAI Images / OpenRouter Images）**，模型管理新增「生图模型」类型及服务商级生图执行器
+- **多生图配置与智能切换**：单个 Agent 可同时挂载多个生图配置（按顺序区分默认与备选），LLM 可根据任务自动选择最合适的生图引擎
+- **更顺手的生图工作流**：
+  - 新增一条龙生图工具（`image_generate_show`），支持同步与异步模式，生成完成后自动展示并标注工作区路径
+  - 支持参考图编辑、指定随机种子（seeds）并逐张记录参数，便于复现与微调
+  - 支持图片重跑与按次编组展示（重跑记录不污染对话上下文），超时或失败时支持手动补录获取文件
 
-### 💬 参数提示与行为护栏
+### 🤖 Mambo Agent 与模型能力升级
 
-- **额外参数提示**：`image_generate` / `image_generate_show` 的工具描述末尾追加该模型支持的
-  `extra` 参数与值域（来自 `meta_config.image_capabilities` 快照）。渲染完全确定性
-  （键与枚举值排序、固定截断：每个枚举 ≤12 值、整段 ≤320 字符），不发网络请求、不读运行时
-  状态 —— 用户不主动改配置，会话前缀不变，KV cache 安全
-- **能力空白不猜**：模型未声明 `supported_parameters` 时提示"未知键会被忽略"，且不下发任何
-  `extra` 键（只发 `prompt` / `n` / `resolution`）
-- **参考图必需**：`input_references.min >= 1` 的编辑类模型（如 `krea/k3-edit`、
-  `recraft/recraft-v4-styles-*`）强制按「支持」处理，未带参考图时直接返回可读错误，
-  不再把必然失败的请求发给服务商
-- 该两项仅作用于 `image_api` 后端；MCP 与对话出图后端的工具描述逐字节不变
+- **子代理断点续连与工具容错**（升级至 `mambo-agents 0.4.2`）：
+  - 子代理中途出错或中断后，可基于已完成进度继续执行，并可在 Agent 配置中自定义断点续连次数上限
+  - 通用子代理自动继承主 Agent 的 MCP 工具与一致的安全审查策略
+  - 单次工具调用异常不再直接打断整轮对话或丢失并行工具结果，Agent 可接收报错自主调整重试
+- **审核与控制体验增强**：安全审核弹窗内联展示 AI 安全预审依据；新增尾部工具调用能力（并整合建议功能）
+- **多模型适配强化**：
+  - 接入 **DeepSeek 文件预上传** 机制，避免多模态大文件导致会话检查点膨胀，优化 DeepSeek 大图与思维链模型的摘要估算
+  - 补齐 **Gemini 4** 系列预置参数，支持通过自定义 API Host 接入 Agent Platform（原 Vertex AI），修复原生通道代理不生效的问题
+  - 升级底层 LangChain / LangGraph 依赖栈，完善会话联网搜索设置项
 
-### 🧱 代码结构
+### 📱 移动端全面对齐
 
-- 新增 `backend/services/generation/image_executors/`（与 `worker/`、`managers/` 同级）：
-  执行器层只做 HTTP 协议适配，不依赖 agent 包，依赖方向保持 `agent → image_executors`
-- `agent/image_gen/` 只保留标准实现类与 agent 工具；`factory` 按后端类型三分支装配
+- **补齐全部核心体验**：移动端全面补齐对话主链路、群聊小屏适配、子代理实时追踪面板（含耗时），以及 Agent 编辑器、资源版本操作、MCP 工具级管理、知识库详情、生图配置、Agent 导入导出与多语言说明
+- **排版细节修复**：修复长代码块撑破移动端屏幕宽度、部分弹窗宽度与交互异常
 
-### ⚠️ 兼容性
+### 🔧 体验优化与问题修复
 
-- 无数据库迁移：`model_type` / `worker_type` 皆为字符串列，`meta_config` 为 TEXT
-- 旧的 `mcp` / `model` 配置、会话模型列表、向量模型、图片重跑接口行为均不变
+- **会话与资源体验**：
+  - 会话列表新增运行状态展示与 Agent 筛选；资源选择器新增「最近使用」虚拟文件夹与完整路径提示
+  - 新增资源版本批量删除，修复删除版本后编辑器回退逻辑及图片预览比例问题
+  - Agent 默认头像升级为名称首字符搭配稳定配色；会话设置补充 Mambo Agent 配置只读预览
+  - 支持 LaTeX 括号分隔符公式渲染；优化长上下文对话的滚动性能
+- **稳定性修复**：
+  - 优化 SSE 断流处理，弱网或锁屏切回前台不再误弹网络错误
+  - 修复子代理读取图片时弹窗无法展示、Group 模式置顶图被遮挡、以及部分图片重跑与超时补录异常
+  - 收紧 API Backend 的 `grep` 结果上限并修复命令超时中止与错误信息丢失问题，修复路径校验与容器语义越界问题
+  - 修复打包运行时缺少 `dist-info/RECORD` 导致后续依赖无法升级的问题
