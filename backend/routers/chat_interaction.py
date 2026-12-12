@@ -2,18 +2,21 @@
 
 import asyncio
 import json
+import logging
 import time
-from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status, BackgroundTasks, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import StreamingResponse
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from backend.services import generation_service
+from backend.services import chat_status_service
 from backend.services.stream_manager_service import stream_manager
 from backend.services.file_service import FileService
 from backend.services import maintenance
+from backend.services.group_chat import service as group_service
+from backend.services.group_chat import generation_bridge
 from backend.crud import chat_crud, message_crud, setting_crud
 from backend import schemas
 from backend.models import chat_model
@@ -21,10 +24,30 @@ from backend.database import get_db, AsyncSessionLocal
 from backend.routers.chat_management import _apply_default_model_to_chat_object
 from backend.exceptions import AppHTTPException
 from backend.schemas import SubMessageType, MessageStatus
-from backend.schemas.message import ToolApprovalRequest, SubMessageConfig, SubMessageUpdate
-from backend.schemas.enums import FileManagementType
+from backend.schemas.message import ToolApprovalRequest, SubMessageUpdate
+from backend.schemas.enums import GroupTaskKind
+
+# 待生成文件的定位 / 入库 / 批量获取统一在 service 层实现，这里只保留
+# 轮询器与 SSE 端点所需的入口（保留私有别名，避免与路由内其它命名混淆）。
+from backend.services import pending_file_service
+from backend.services.pending_file_service import (
+    PENDING_FAIL_REASON_TASK_FAILED,
+    PENDING_FAIL_REASON_TIMEOUT,
+    broadcast_chat_event as _broadcast_chat_event,
+    chat_subscribers as _chat_subscribers,
+    drive_pending_image_downloads as _drive_pending_image_downloads,
+    fetch_inflight as _fetch_inflight,
+    locate_pending_file as _locate_pending_file,
+    mark_pending_failed as _mark_pending_failed,
+    persist_pending_deadline as _persist_pending_deadline,
+    process_pending_file as _process_pending_file,
+    scan_chat_pending_sub_messages as _scan_chat_pending_sub_messages,
+)
 
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
+
 
 class TaskStatusRequest(BaseModel):
     task_ids: List[str]
@@ -39,6 +62,62 @@ class AskUserAnswerRequest(BaseModel):
     ask_status: str = "answered"
 
 
+class ImageRunRerunRequest(BaseModel):
+    """图片重跑参数：留空的字段沿用该插槽上一次生成的取值。"""
+
+    prompt: Optional[str] = None
+    negative_prompt: Optional[str] = None
+    resolution: Optional[str] = None
+    count: Optional[int] = None
+    mode: Optional[str] = None
+    extra: Optional[dict] = None
+    path: Optional[str] = None
+    timeout: Optional[int] = None
+    # 参考图：workspace 虚拟路径列表；后端不支持参考图时会明确报错
+    reference_images: Optional[List[str]] = None
+    # 种子：数字或数字数组，-1 随机；生成张数以 count 为准
+    seeds: Optional[Union[int, List[int]]] = None
+
+
+class PendingFileFetchResponse(BaseModel):
+    """手动获取待生成文件的结果。
+
+    - ``completed``：已下载并入库，附 ``file_id`` / ``file_info``；
+    - ``running``：任务仍在生成或文件尚未写完，稍后可再次点击；
+    - ``failed``：任务失败 / 下载失败，``error`` 为原因。
+    """
+
+    status: str
+    file_id: Optional[str] = None
+    file_info: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class PendingFileFetchRequest(BaseModel):
+    """批量获取待生成文件的入参：同一 run 的所有槽位一次性传完。"""
+
+    sub_message_ids: List[str] = []
+
+
+class PendingFileFetchItem(BaseModel):
+    """批量获取结果里的单条状态。"""
+
+    sub_message_id: str
+    status: str
+    file_id: Optional[str] = None
+    file_info: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class PendingFileFetchBatchResponse(BaseModel):
+    """批量获取结果：``items`` 与入参顺序一致，另附状态计数。"""
+
+    items: List[PendingFileFetchItem] = []
+    completed: int = 0
+    running: int = 0
+    failed: int = 0
+
+
 # ----------------------------------------------------------------------
 # Pending file (show wait) — 按会话聚合
 # 同一会话的所有待生成文件共享一个轮询任务与一个 backend 实例。
@@ -47,126 +126,6 @@ class AskUserAnswerRequest(BaseModel):
 # ----------------------------------------------------------------------
 
 _chat_pending_tasks: dict[str, asyncio.Task] = {}
-_chat_subscribers: dict[str, set[asyncio.Queue]] = {}
-
-
-async def _broadcast_chat_event(chat_id: str, event: dict) -> None:
-    queues = _chat_subscribers.get(chat_id)
-    if not queues:
-        return
-    for queue in list(queues):
-        try:
-            queue.put_nowait(event)
-        except Exception:
-            pass
-
-
-async def _process_pending_file(
-    backend,
-    sub_message_id: str,
-    path: str,
-) -> dict:
-    """下载 → 稳定性校验 → 入库 → 更新子消息。
-
-    返回 {"type": "file_ready", "file_id", "file_info"} 或
-         {"type": "still_writing"}（文件未写完，等待下一轮）。
-    """
-    # 延迟导入：mambo_agents.backends 依赖较重，仅在处理挂起文件时加载
-    from mambo_agents.backends.schemas import VirtualPath
-    from mambo_agents.backends.protocol import _get_mime_type
-
-    r1 = await backend.adownload_files([VirtualPath(path)])
-    size1 = len(r1[0].content) if r1 and r1[0].content else 0
-    if size1 == 0:
-        return {"type": "still_writing"}
-
-    await asyncio.sleep(2)
-    r2 = await backend.adownload_files([VirtualPath(path)])
-    size2 = len(r2[0].content) if r2 and r2[0].content else 0
-    if size1 != size2:
-        return {"type": "still_writing"}
-
-    content = r2[0].content
-    filename = PurePosixPath(path).name
-    mime = _get_mime_type(path)
-
-    if content:
-        sample = content[:8192]
-        try:
-            sample.decode("utf-8")
-            from backend.utils.file_utils import FileUtils
-            mime = FileUtils.correct_mime_type(filename, mime, sample)
-        except (UnicodeDecodeError, ValueError, LookupError):
-            pass
-
-    async with AsyncSessionLocal() as db:
-        fs = FileService(db)
-        db_file = await fs.save_file_from_bytes(
-            data=content or b"",
-            filename=filename,
-            mime_type=mime,
-            management_type=[FileManagementType.SUB_MESSAGE.value],
-            sub_path="chat_attachments",
-        )
-
-        # 保留创建时设置的 show_tool_mode（防止轮询完成时被覆盖）
-        existing_sub = await message_crud.get_sub_message(db, sub_message_id)
-        show_tool_mode = None
-        if existing_sub and existing_sub.config:
-            raw_cfg = existing_sub.config
-            if isinstance(raw_cfg, str):
-                raw_cfg = json.loads(raw_cfg)
-            show_tool_mode = raw_cfg.get("show_tool_mode") if isinstance(raw_cfg, dict) else getattr(raw_cfg, "show_tool_mode", None)
-
-        await message_crud.update_sub_message(
-            db,
-            sub_message_id,
-            SubMessageUpdate(
-                content=db_file.id,
-                status=MessageStatus.COMPLETED,
-                config=SubMessageConfig(
-                    context_participation_length=0,
-                    pending_file_path=None,
-                    pending_file_timeout=None,
-                    show_tool_mode=show_tool_mode,
-                ),
-            ),
-        )
-
-        file_schema = fs.convert_to_schema(db_file)
-        file_info = file_schema.model_dump(mode='json')
-
-    return {
-        "type": "file_ready",
-        "file_id": db_file.id,
-        "file_info": file_info,
-    }
-
-
-async def _scan_chat_pending_sub_messages(
-    db: AsyncSession, chat_id: str,
-) -> dict[str, tuple[str, int]]:
-    """扫描会话下所有等待中的文件子消息，返回 {sub_message_id: (path, timeout)}。"""
-    pending: dict[str, tuple[str, int]] = {}
-    msgs = await message_crud.get_messages_by_chat(db, chat_id=chat_id)
-    for msg in msgs:
-        for sub in msg.sub_messages:
-            if sub.type != SubMessageType.FILE.value or sub.status != MessageStatus.WAITING.value:
-                continue
-            raw_cfg = sub.config
-            if isinstance(raw_cfg, str):
-                try:
-                    raw_cfg = json.loads(raw_cfg)
-                except json.JSONDecodeError:
-                    continue
-            if not isinstance(raw_cfg, dict):
-                continue
-            path = raw_cfg.get("pending_file_path")
-            if not path:
-                continue
-            timeout = raw_cfg.get("pending_file_timeout") or 300
-            pending[sub.id] = (path, int(timeout))
-    return pending
 
 
 async def _poll_chat_pending_files(chat_id: str) -> None:
@@ -174,73 +133,112 @@ async def _poll_chat_pending_files(chat_id: str) -> None:
     from backend.services.generation.agent.backend_factory import (
         build_backend_from_chat_id,
     )
-    # 延迟导入：mambo_agents.backends 依赖较重
-    from mambo_agents.backends.schemas import VirtualPath
+    from backend.services.generation.agent.image_gen.factory import (
+        build_image_gen_standard_from_chat_id,
+    )
 
     backend = None
     try:
         async with AsyncSessionLocal() as db:
             backend = await build_backend_from_chat_id(db, chat_id)
 
-        # sub_message_id -> (path, timeout, deadline)
-        pending: dict[str, tuple[str, int, float]] = {}
+        # sub_message_id -> {path, timeout, task_id, prefix, count, deadline}
+        pending: dict[str, dict] = {}
+        # task_id -> {last, done, errors}：异步生图下载的节流状态
+        image_state: dict[str, dict] = {}
+        # 生图配置名称 -> 实现：一个会话可能同时挂了多个生图配置
+        image_standards: dict = {}
+
+        async def _resolve_image_standard(generator=None):
+            """按配置名称取实现；不可用时返回 None（下一轮会重试）。"""
+            key = generator or None
+            if key in image_standards:
+                return image_standards[key]
+            async with AsyncSessionLocal() as db:
+                standard = await build_image_gen_standard_from_chat_id(
+                    db, chat_id, generator=key
+                )
+            if standard is not None:
+                image_standards[key] = standard
+            return standard
 
         while True:
             # 1. 与 DB 同步 pending 集合（新文件自动纳入，已终态移除）
             async with AsyncSessionLocal() as db:
                 db_pending = await _scan_chat_pending_sub_messages(db, chat_id)
 
-            now = time.monotonic()
             for sub_id in list(pending.keys()):
                 if sub_id not in db_pending:
                     del pending[sub_id]
-            for sub_id, (path, timeout) in db_pending.items():
-                if sub_id not in pending:
-                    pending[sub_id] = (path, timeout, now + timeout)
+            for sub_id, info in db_pending.items():
+                if sub_id in pending:
+                    # 已下载标记可能由别的轮询实例写入，跟随 DB 更新
+                    pending[sub_id]["downloaded"] = info.get("downloaded")
+                    continue
+                # 截止时间优先用落库的绝对值：轮询器重连不能把「60 秒超时」重置，
+                # 否则会无限顺延，还会重复下载入库。
+                deadline = info.get("deadline")
+                if deadline is None:
+                    deadline = time.time() + info["timeout"]
+                    await _persist_pending_deadline(sub_id, deadline)
+                pending[sub_id] = {**info, "deadline": deadline}
 
             if not pending:
                 break
 
-            # 2. 逐个处理：超时 → failed；就绪 → 入库 + completed
-            for sub_id, (path, timeout, deadline) in list(pending.items()):
-                if time.monotonic() >= deadline:
-                    async with AsyncSessionLocal() as db:
-                        await message_crud.update_sub_message(
-                            db,
-                            sub_id,
-                            SubMessageUpdate(status=MessageStatus.FAILED),
-                        )
-                    await _broadcast_chat_event(chat_id, {
-                        "type": "file_timeout",
-                        "sub_message_id": sub_id,
-                        "path": path,
-                    })
-                    del pending[sub_id]
+            # 2. 异步生图：任务收敛后先把图下载到确定路径（文件出现由下一步接管）
+            if any(item["task_id"] for item in db_pending.values()):
+                failed_tasks = await _drive_pending_image_downloads(
+                    _resolve_image_standard, backend, db_pending, image_state
+                )
+                for item in pending.values():
+                    reason = failed_tasks.get(item["task_id"])
+                    if reason is not None:
+                        item["deadline"] = 0.0
+                        item["fail_reason"] = PENDING_FAIL_REASON_TASK_FAILED
+                        item["fail_error"] = reason
+
+            # 3. 逐个处理：先判文件是否就绪，未就绪再判是否超时
+            for sub_id, item in list(pending.items()):
+                if sub_id in _fetch_inflight:
                     continue
 
-                try:
-                    pp = PurePosixPath(path)
-                    glob_result = await backend.aglob(pp.name, VirtualPath(str(pp.parent)))
-                    file_appeared = glob_result.error is None and bool(glob_result.matches)
-                except Exception:
-                    file_appeared = False
+                path = item["path"]
 
-                if not file_appeared:
+                # 精确名未命中时按主干通配兜底：扩展名可能与登记值不一致
+                actual_path = await _locate_pending_file(
+                    backend, path, loose=bool(item.get("task_id"))
+                )
+
+                if actual_path:
+                    result = await _process_pending_file(backend, sub_id, actual_path)
+                    if result["type"] == "file_ready":
+                        await _broadcast_chat_event(chat_id, {
+                            "type": "file_ready",
+                            "sub_message_id": sub_id,
+                            "file_id": result["file_id"],
+                            "file_info": result["file_info"],
+                        })
+                        del pending[sub_id]
+                    elif result["type"] == "already_ready":
+                        # 已入库过（并发/重试），无需再广播，直接收尾
+                        del pending[sub_id]
                     continue
 
-                result = await _process_pending_file(backend, sub_id, path)
-                if result["type"] == "file_ready":
-                    await _broadcast_chat_event(chat_id, {
-                        "type": "file_ready",
-                        "sub_message_id": sub_id,
-                        "file_id": result["file_id"],
-                        "file_info": result["file_info"],
-                    })
-                    del pending[sub_id]
+                if time.time() < item["deadline"]:
+                    continue
+
+                await _mark_pending_failed(
+                    chat_id,
+                    sub_id,
+                    path,
+                    item.get("fail_reason") or PENDING_FAIL_REASON_TIMEOUT,
+                )
+                del pending[sub_id]
 
             await asyncio.sleep(3)
 
-        # 3. 所有 pending 终态 → 通知订阅连接正常关闭
+        # 4. 所有 pending 终态 → 通知订阅连接正常关闭
         await _broadcast_chat_event(chat_id, {"type": "__done__"})
 
     finally:
@@ -280,9 +278,31 @@ async def _start_generation_task(
         background_tasks: BackgroundTasks,
         chat_id: str,
         assistant_message_id: str,
-        is_retry: bool = False
+        is_retry: bool = False,
+        db: Optional[AsyncSession] = None,
+        new_user_turn: bool = False,
 ):
+    # 群成员子会话：统一交给群调度器排队，不直接后台生成。
+    # 消息（用户消息 / assistant 占位）已由此前的入口创建，桥接按既有 assistantMessageId 执行。
+    if db is not None:
+        group_id = await group_service.resolve_group_id_for_member(db, chat_id)
+        if group_id:
+            await stream_manager.release_generation_lock(chat_id)
+            await generation_bridge.enqueue_member_turn(
+                db,
+                group_id=group_id,
+                member_chat_id=chat_id,
+                kind=GroupTaskKind.USER_MESSAGE.value,
+                payload={"recover_from_error": True} if is_retry else {},
+                assistant_message_id=assistant_message_id,
+                # 仅「用户在该子会话新发一条消息」算新一次发起沟通；重试/重生成/编辑重发/恢复沿用当前额度
+                new_episode=new_user_turn,
+            )
+            return
+
     await stream_manager.mark_task_running(assistant_message_id)
+    await stream_manager.set_chat_generating(chat_id)
+    await chat_status_service.publish_chat_status(chat_id, {"generating": True, "pendingReview": False})
     if is_retry:
         background_tasks.add_task(generation_service._run_retry_generation_task, chat_id, assistant_message_id)
     else:
@@ -335,8 +355,14 @@ async def _hydrate_and_validate_messages(
     summary="获取单个会话及其消息",
     response_model_exclude_none=True
 )
-async def read_chat_with_messages(chat_id: str, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
-    background_tasks.add_task(_touch_chat_task, chat_id)
+async def read_chat_with_messages(
+        chat_id: str,
+        background_tasks: BackgroundTasks,
+        mark_read: bool = Query(False, description="是否推进会话已读水位（仅用户主动打开会话时为 True）"),
+        db: AsyncSession = Depends(get_db)
+):
+    if mark_read:
+        background_tasks.add_task(_touch_chat_task, chat_id)
 
     db_chat = await chat_crud.get_chat_meta(db, chat_id=chat_id)
     if db_chat is None:
@@ -418,7 +444,7 @@ async def update_message_and_regenerate(
     assistant_placeholder = await generation_service.prepare_for_regeneration(
         db=db, chat_id=db_message.chatId, base_message_id=new_user_message.id
     )
-    await _start_generation_task(background_tasks, db_message.chatId, assistant_placeholder.id)
+    await _start_generation_task(background_tasks, db_message.chatId, assistant_placeholder.id, db=db)
 
     # 修复: 从活跃路径中重新获取，以避免 DetachedInstanceError 并装配 sibling 元数据
     active_msgs = await message_crud.get_messages_by_chat(db, chat_id=db_message.chatId, latest_usage_only=True)
@@ -464,7 +490,15 @@ async def get_message_task_substeps(
         raise HTTPException(status_code=404, detail="Message not found")
 
     subs = await message_crud.get_task_substeps(db, message_id, task_group_id)
-    return [schemas.SubMessage.model_validate(s) for s in subs]
+    file_service = FileService(db)
+    result = []
+    for sub in subs:
+        sub_schema = schemas.SubMessage.model_validate(sub)
+        if sub_schema.content:
+            # 展示层补全 media 下载 url（子代理 read 等工具读取的图片），不落库
+            sub_schema.content = await file_service.hydrate_task_substep_content(sub_schema.content)
+        result.append(sub_schema)
+    return result
 
 
 @router.delete(
@@ -496,6 +530,115 @@ async def update_sub_message(
     if not updated_sub_message:
         raise HTTPException(status_code=404, detail="SubMessage not found")
     return updated_sub_message
+
+
+@router.post(
+    "/image-runs/{sub_message_id}/rerun",
+    summary="对图片子消息重新生成（调参重跑，不写入对话上下文）",
+)
+async def rerun_image_run(sub_message_id: str, request: ImageRunRerunRequest):
+    from backend.services.image_run_service import (
+        ImageRunConflictError,
+        ImageRunError,
+        rerun_image_run as _rerun_image_run,
+    )
+
+    allowed_modes = {"Normal", "Mini_Avatar", "Gal_Avatar", "Group", "Spark"}
+    if request.mode is not None and request.mode not in allowed_modes:
+        raise AppHTTPException(
+            status_code=400,
+            error_code="INVALID_IMAGE_MODE",
+            detail=f"不支持的展示模式: {request.mode}",
+        )
+
+    try:
+        return await _rerun_image_run(
+            sub_message_id=sub_message_id,
+            overrides=request.model_dump(),
+        )
+    except ImageRunConflictError as exc:
+        raise AppHTTPException(
+            status_code=409, error_code="IMAGE_RUN_IN_PROGRESS", detail=str(exc)
+        )
+    except ImageRunError as exc:
+        raise AppHTTPException(
+            status_code=400, error_code="IMAGE_RUN_FAILED", detail=str(exc)
+        )
+
+
+@router.post(
+    "/pending-files/fetch",
+    response_model=PendingFileFetchBatchResponse,
+    summary="批量获取（下载并入库）多条等待超时的待生成文件",
+)
+async def fetch_pending_files_api(request: PendingFileFetchRequest):
+    """批量补录待生成文件：同一生图任务只驱动一次下载，再逐张入库。
+
+    超时是正常结果，本接口只负责「超时之后如何把已经生成好的图取回来」。
+    入参可以是同一次生图的多个 ``waiting`` / ``failed`` 槽位，一次调用即可把
+    ``count=N`` 的全部图片补录完成。逐条返回结果：
+
+    - ``completed``：已入库，附 ``file_id`` / ``file_info``；
+    - ``running``：任务仍在生成或文件尚未写完，稍后可再次点击；
+    - ``failed``：原因见 ``error``（``not_produced`` 表示服务实际出图少于请求张数）。
+    """
+    ids = [
+        i for i in dict.fromkeys(request.sub_message_ids) if isinstance(i, str) and i
+    ]
+    if not ids:
+        raise AppHTTPException(
+            status_code=400,
+            error_code="PENDING_FILE_IDS_REQUIRED",
+            detail="请提供至少一个待生成文件子消息 ID",
+        )
+
+    items = await pending_file_service.fetch_pending_files(ids)
+    if not items:
+        raise AppHTTPException(
+            status_code=404,
+            error_code="PENDING_FILE_NOT_FOUND",
+            detail="找不到待生成文件子消息",
+        )
+
+    payload = [
+        PendingFileFetchItem(
+            sub_message_id=item.sub_message_id,
+            status=item.status,
+            file_id=item.file_id,
+            file_info=item.file_info,
+            error=item.error,
+        )
+        for item in items
+    ]
+    return PendingFileFetchBatchResponse(
+        items=payload,
+        completed=sum(1 for i in payload if i.status == "completed"),
+        running=sum(1 for i in payload if i.status == "running"),
+        failed=sum(1 for i in payload if i.status == "failed"),
+    )
+
+
+@router.post(
+    "/pending-files/{sub_message_id}/fetch",
+    response_model=PendingFileFetchResponse,
+    summary="手动获取（下载并入库）一条等待超时的待生成文件",
+)
+async def fetch_pending_file(sub_message_id: str):
+    """单条获取（旧入口），内部复用批量实现。"""
+    items = await pending_file_service.fetch_pending_files([sub_message_id])
+    if not items:
+        raise AppHTTPException(
+            status_code=404,
+            error_code="PENDING_FILE_NOT_FOUND",
+            detail="找不到该文件子消息",
+        )
+    item = items[0]
+    return PendingFileFetchResponse(
+        status=item.status,
+        file_id=item.file_id,
+        file_info=item.file_info,
+        error=item.error,
+    )
 
 
 @router.post("/messages/{message_id}/stop", status_code=status.HTTP_202_ACCEPTED, summary="请求停止AI生成")
@@ -562,7 +705,9 @@ async def prepare_to_generate(
         user_message, assistant_placeholder = await generation_service.create_user_message_and_prepare_generation(
             db=db, chat_id=chat_id, request=request
         )
-        await _start_generation_task(background_tasks, chat_id, assistant_placeholder.id)
+        await _start_generation_task(
+            background_tasks, chat_id, assistant_placeholder.id, db=db, new_user_turn=True
+        )
 
         # 修复: 从活跃路径中重新获取，以避免 DetachedInstanceError 并装配 sibling 元数据
         active_msgs = await message_crud.get_messages_by_chat(db, chat_id=chat_id)
@@ -602,7 +747,7 @@ async def prepare_to_regenerate(
             db=db, chat_id=chat_id, base_message_id=from_message_id,
         )
 
-        await _start_generation_task(background_tasks, chat_id, assistant_placeholder.id)
+        await _start_generation_task(background_tasks, chat_id, assistant_placeholder.id, db=db)
 
         # 修复: 从活跃路径中重新获取，以避免 DetachedInstanceError 并装配 sibling 元数据
         active_msgs = await message_crud.get_messages_by_chat(db, chat_id=chat_id)
@@ -643,7 +788,15 @@ async def retry_failed_generation(
         raise AppHTTPException(status_code=409, error_code="GENERATION_IN_PROGRESS", detail="该会话已有正在进行的生成任务，请等待完成后再试。")
 
     try:
-        await _start_generation_task(background_tasks, db_message.chatId, message_id, is_retry=True)
+        # 1) 清理将被重跑的 task 步骤。必须在启动生成前完成：前端收到重试响应后会
+        #    立即按状态变化重新拉取步骤，若后台再清理，前端会拿到清理前的旧快照。
+        await generation_service._cleanup_retried_task_steps(db, message_id)
+
+        # 2) 恢复执行的工具不会重新发 create_call_instruction，这里把已中断的工具气泡
+        #    复位为 GENERATING，让接口响应/首帧 SSE 立即显示“生成中”。
+        await generation_service._reset_retry_tool_statuses(db, message_id)
+
+        await _start_generation_task(background_tasks, db_message.chatId, message_id, is_retry=True, db=db)
 
         active_msgs = await message_crud.get_messages_by_chat(db, chat_id=db_message.chatId)
         populated_msg = next((m for m in active_msgs if m.id == message_id), db_message)
@@ -654,6 +807,11 @@ async def retry_failed_generation(
 
         return response_message
     except Exception:
+        # 启动失败时把已复位的工具状态回退，避免残留“生成中”
+        try:
+            await generation_service._finalize_retry_tool_statuses(db, message_id)
+        except Exception:
+            pass
         await stream_manager.release_generation_lock(db_message.chatId)
         raise
 
@@ -760,7 +918,7 @@ async def review_tool_call(
         )
 
         if affected_rows == len(sub_ids):
-            await _start_generation_task(background_tasks, db_message.chatId, message_id)
+            await _start_generation_task(background_tasks, db_message.chatId, message_id, db=db)
             is_resuming = True
 
     # 修复: 从活跃路径中重新获取，以装配 sibling 元数据
@@ -772,6 +930,8 @@ async def review_tool_call(
 
     if is_resuming:
         response_message.status = schemas.MessageStatus.GENERATING
+    else:
+        await chat_status_service.publish_current_status(db_message.chatId)
 
     return response_message
 
@@ -830,7 +990,7 @@ async def answer_ask_user(
         )
 
         if affected_rows == len(sub_ids):
-            await _start_generation_task(background_tasks, db_message.chatId, message_id)
+            await _start_generation_task(background_tasks, db_message.chatId, message_id, db=db)
             is_resuming = True
 
     active_msgs = await message_crud.get_messages_by_chat(db, chat_id=db_message.chatId)
@@ -841,6 +1001,8 @@ async def answer_ask_user(
 
     if is_resuming:
         response_message.status = schemas.MessageStatus.GENERATING
+    else:
+        await chat_status_service.publish_current_status(db_message.chatId)
 
     return response_message
 

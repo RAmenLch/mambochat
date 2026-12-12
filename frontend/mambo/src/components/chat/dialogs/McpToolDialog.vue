@@ -20,12 +20,38 @@
         <div class="tool-detail-container" v-if="getParsedContent(msg)">
           <div class="tool-header">
             <h3>
-              <span v-if="getMcpUnpacked(msg).isMcpWrapped" class="mcp-meta-tag">{{ t('chat.message.mcp.mcpTool') }}</span>
+              <span v-if="getMcpMetaTag(msg)" class="mcp-meta-tag">{{ getMcpMetaTag(msg) }}</span>
               {{ getMcpUnpacked(msg).displayName }}
             </h3>
             <p v-if="getToolDescription(msg)" class="tool-desc">
               {{ getToolDescription(msg) }}
             </p>
+          </div>
+
+          <!-- AI 安全审核结论（与待审工具同页展示） -->
+          <div
+            v-if="securityReviewByMsgId.get(msg.id)"
+            class="security-review-card"
+            :class="{ 'is-failed': !securityReviewByMsgId.get(msg.id)!.passed }"
+          >
+            <div class="security-review-head">
+              <span class="security-review-title">🛡️ {{ t('chat.message.mcp.securityReview') }}</span>
+              <el-tag
+                :type="securityReviewByMsgId.get(msg.id)!.passed ? 'success' : 'danger'"
+                size="small"
+                effect="light"
+              >
+                {{ securityReviewByMsgId.get(msg.id)!.passed ? $t('agent.securityReviewPassed') : $t('agent.securityReviewFailed') }}
+              </el-tag>
+              <el-tag
+                :type="riskTagType(securityReviewByMsgId.get(msg.id)!.risk_level)"
+                size="small"
+                effect="plain"
+              >
+                {{ t('chat.message.mcp.riskLevel') }}: {{ securityReviewByMsgId.get(msg.id)!.risk_level.toUpperCase() }}
+              </el-tag>
+            </div>
+            <div class="security-review-reason">{{ securityReviewByMsgId.get(msg.id)!.reason }}</div>
           </div>
 
           <div class="tool-arguments">
@@ -113,29 +139,37 @@
                 </a>
               </div>
             </template>
-            <div class="result-box" :class="{ 'is-error': (getParsedContent(msg) as McpToolContent).is_error }">
-              {{ (getParsedContent(msg) as McpToolContent).result ? getResultDisplayText(msg.id, (getParsedContent(msg) as McpToolContent).result || '') : t('chat.message.mcp.noResult') }}
-            </div>
-            <el-button
-              v-if="isResultTruncated(msg.id, (getParsedContent(msg) as McpToolContent).result || '')"
-              type="primary"
-              link
-              size="small"
-              class="arg-expand-btn"
-              @click="toggleResultExpand(msg.id)"
-            >
-              {{ t('chat.message.mcp.expandFullContent', { count: getResultFullLength(msg.id, (getParsedContent(msg) as McpToolContent).result || '') }) }}
-            </el-button>
-            <el-button
-              v-else-if="isResultExpanded(msg.id)"
-              type="primary"
-              link
-              size="small"
-              class="arg-expand-btn"
-              @click="toggleResultExpand(msg.id)"
-            >
-              {{ t('chat.message.mcp.collapseContent') }}
-            </el-button>
+            <template v-if="webSearchParsed(msg)">
+              <WebSearchResultList
+                :parsed="webSearchParsed(msg) as WebSearchParsed"
+                :raw-result="(getParsedContent(msg) as McpToolContent).result"
+              />
+            </template>
+            <template v-else>
+              <div class="result-box" :class="{ 'is-error': (getParsedContent(msg) as McpToolContent).is_error }">
+                {{ (getParsedContent(msg) as McpToolContent).result ? getResultDisplayText(msg.id, (getParsedContent(msg) as McpToolContent).result || '') : t('chat.message.mcp.noResult') }}
+              </div>
+              <el-button
+                v-if="isResultTruncated(msg.id, (getParsedContent(msg) as McpToolContent).result || '')"
+                type="primary"
+                link
+                size="small"
+                class="arg-expand-btn"
+                @click="toggleResultExpand(msg.id)"
+              >
+                {{ t('chat.message.mcp.expandFullContent', { count: getResultFullLength(msg.id, (getParsedContent(msg) as McpToolContent).result || '') }) }}
+              </el-button>
+              <el-button
+                v-else-if="isResultExpanded(msg.id)"
+                type="primary"
+                link
+                size="small"
+                class="arg-expand-btn"
+                @click="toggleResultExpand(msg.id)"
+              >
+                {{ t('chat.message.mcp.collapseContent') }}
+              </el-button>
+            </template>
           </div>
 
           <div v-if="msg.type === 'ReviewTool'" class="tool-actions-wrapper">
@@ -170,44 +204,6 @@
         </div>
       </el-tab-pane>
 
-      <!-- AI 安全审核 Tab（仅 McpTool + 有对应 SecurityReview 时显示） -->
-      <el-tab-pane
-        v-if="activeSecurityReviewContent"
-        :key="'security_review_' + activeSecurityReviewContent.tool_call_id"
-        :label="'🛡️ ' + $t('agent.securityReviewPassed')"
-        :name="securityReviewTabName"
-      >
-        <div class="tool-detail-container">
-          <div class="tool-header">
-            <h3>{{ activeSecurityReviewContent.tool_name }}</h3>
-            <el-tag
-              :type="activeSecurityReviewContent.passed ? 'success' : 'danger'"
-              size="default"
-              effect="light"
-              class="security-review-status-tag"
-            >
-              {{ activeSecurityReviewContent.passed ? $t('agent.securityReviewPassed') : $t('agent.securityReviewFailed') }}
-            </el-tag>
-            <p class="tool-desc">{{ activeSecurityReviewContent.passed ? $t('agent.securityReviewDesc') : $t('agent.securityReviewFailedDesc') }}</p>
-          </div>
-
-          <el-descriptions :column="1" border size="default" class="security-review-descriptions">
-            <el-descriptions-item :label="$t('agent.securityReviewRiskLevel')">
-              <el-tag
-                :type="riskLevelTagType"
-                size="small"
-                effect="plain"
-              >
-                {{ activeSecurityReviewContent.risk_level.toUpperCase() }}
-              </el-tag>
-            </el-descriptions-item>
-            <el-descriptions-item :label="$t('agent.securityReviewReason')">
-              <div class="security-review-reason">{{ activeSecurityReviewContent.reason }}</div>
-            </el-descriptions-item>
-          </el-descriptions>
-        </div>
-      </el-tab-pane>
-
       <!-- 子代理追踪 Tab（仅 task 工具 + 有步骤时显示） -->
       <el-tab-pane
         v-if="taskSubSteps.length > 0"
@@ -218,6 +214,7 @@
         <div class="tool-detail-container">
           <TaskSubAgentPanel
             :steps="taskSubSteps"
+            :is-running="isTaskRunning"
             :security-review-map="securityReviewMap"
             :review-tool-map="reviewToolMap"
           />
@@ -241,12 +238,14 @@ import { useI18n } from 'vue-i18n';
 import { useMcpStore } from '@/stores/mcpStore';
 import { useChatInteractionStore } from '@/stores/chatInteractionStore';
 import { useChatSessionStore } from '@/stores/chatSessionStore';
-import { getMessageTaskSubSteps } from '@/api/chatService';
-import type { SubMessage, McpToolContent, ReviewToolContent, ToolDecision, SchemaProperty, TaskSubStepContent, Message, SecurityReviewContent, MultimodalMedia } from '@/api/types';
+import { useTaskSubSteps } from '@/composables/useTaskSubSteps';
+import type { SubMessage, McpToolContent, ReviewToolContent, ToolDecision, SchemaProperty, Message, SecurityReviewContent, MultimodalMedia } from '@/api/types';
 import { unpackMcpToolCall } from '@/utils/mcpToolUnpack';
+import { parseWebSearchResult, type WebSearchParsed } from '@/utils/webSearchResult';
 import { resolveFileUrl } from '@/services/electronUrl';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import TaskSubAgentPanel from '../task/TaskSubAgentPanel.vue';
+import WebSearchResultList from '@/components/chat/WebSearchResultList.vue';
 
 const { t } = useI18n();
 const mcpStore = useMcpStore();
@@ -359,34 +358,33 @@ const subagentTabName = computed(() =>
   taskToolCallId.value ? `__subagent__` : ''
 );
 
-/** 当前工具对应 SecurityReview 内容（从 toolMessages 的所有 tool_call_id 推导）*/
-const activeSecurityReviewContent = computed(() => {
-  if (props.mode === 'review_all') return null;
+/** task 工具是否仍在执行（用于子代理面板的耗时实时增长） */
+const isTaskRunning = computed(() => {
+  const targetId = taskToolCallId.value;
+  if (!targetId) return false;
+  return toolMessages.value.some(msg => {
+    const content = getParsedContent(msg) as McpToolContent | null;
+    return content?.tool_call_id === targetId && msg.status === 'generating';
+  });
+});
+
+/** 子消息 id → 该工具自己的 AI 审核记录（按 tool_call_id 精确匹配，不区分弹窗模式） */
+const securityReviewByMsgId = computed(() => {
+  const map = new Map<string, SecurityReviewContent>();
   for (const msg of toolMessages.value) {
     if (msg.type !== 'McpTool' && msg.type !== 'ReviewTool') continue;
     try {
-      let toolCallId: string | undefined;
-      if (msg.type === 'McpTool') {
-        toolCallId = (getParsedContent(msg) as McpToolContent | null)?.tool_call_id;
-      } else {
-        toolCallId = (getParsedContent(msg) as ReviewToolContent | null)?.tool_call_id;
-      }
-      if (toolCallId) {
-        const sr = securityReviewMap.value.get(toolCallId);
-        if (sr) return sr;
-      }
+      const toolCallId = (getParsedContent(msg) as McpToolContent | ReviewToolContent | null)?.tool_call_id;
+      if (!toolCallId) continue;
+      const sr = securityReviewMap.value.get(toolCallId);
+      if (sr) map.set(msg.id, sr);
     } catch { /* ignore */ }
   }
-  return null;
+  return map;
 });
 
-const securityReviewTabName = computed(() =>
-  activeSecurityReviewContent.value ? `__security_review__` : ''
-);
-
 /** 风险等级对应的 el-tag type */
-const riskLevelTagType = computed(() => {
-  const level = activeSecurityReviewContent.value?.risk_level;
+function riskTagType(level?: string): 'success' | 'warning' | 'danger' | 'info' {
   switch (level) {
     case 'low': return 'success';
     case 'medium': return 'warning';
@@ -394,7 +392,7 @@ const riskLevelTagType = computed(() => {
     case 'critical': return 'danger';
     default: return 'info';
   }
-});
+}
 
 /** parentMessage 中所有 SecurityReview 子消息的 tool_call_id → content 映射 */
 const securityReviewMap = computed(() => {
@@ -434,64 +432,11 @@ const reviewToolMap = computed(() => {
   return map;
 });
 
-/** task 工具对应的子代理追踪步骤（store 优先，缺失时按需拉取） */
-const taskSubSteps = ref<SubMessage[]>([]);
-const taskSubStepsCache = new Map<string, SubMessage[]>();
-
-function sortTaskSubSteps(steps: SubMessage[]): SubMessage[] {
-  return [...steps].sort((a, b) => {
-    try {
-      const ca: TaskSubStepContent = JSON.parse(a.content);
-      const cb: TaskSubStepContent = JSON.parse(b.content);
-      return ca.step_order - cb.step_order;
-    } catch {
-      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    }
-  });
-}
-
-watch(
-  [() => props.visible, taskToolCallId, () => liveParentMessage.value?.id],
-  async () => {
-    if (!props.visible || !taskToolCallId.value) {
-      taskSubSteps.value = [];
-      return;
-    }
-    const toolCallId = taskToolCallId.value;
-    const parentMsg = liveParentMessage.value;
-
-    // 1) store 中已有（SSE 生成中推送的完整数据）→ 直接用
-    if (parentMsg) {
-      const fromStore = parentMsg.sub_messages.filter(
-        sm => sm.type === 'TaskSubStep' && sm.config?.task_group_id === toolCallId
-      );
-      if (fromStore.length > 0) {
-        taskSubSteps.value = sortTaskSubSteps(fromStore);
-        return;
-      }
-    }
-
-    // 2) store 无数据（刷新后）→ 按需拉取，带组件级缓存
-    const messageId = parentMsg?.id ?? props.parentMessageId;
-    if (!messageId) {
-      taskSubSteps.value = [];
-      return;
-    }
-    const cacheKey = `${messageId}:${toolCallId}`;
-    if (taskSubStepsCache.has(cacheKey)) {
-      taskSubSteps.value = taskSubStepsCache.get(cacheKey)!;
-      return;
-    }
-    try {
-      const fetched = await getMessageTaskSubSteps(messageId, toolCallId);
-      const sorted = sortTaskSubSteps(fetched);
-      taskSubStepsCache.set(cacheKey, sorted);
-      taskSubSteps.value = sorted;
-    } catch (error) {
-      console.error('Failed to fetch task substeps:', error);
-      taskSubSteps.value = [];
-    }
-  },
+/** task 工具对应的子代理追踪步骤：store 实时数据 + 按需拉取的历史数据合并 */
+const { steps: taskSubSteps } = useTaskSubSteps(
+  liveParentMessage,
+  taskToolCallId,
+  computed(() => props.visible),
 );
 
 watch(() => toolMessages.value, (newVal) => {
@@ -525,6 +470,13 @@ function getParsedContent(msg: SubMessage): McpToolContent | ReviewToolContent |
   }
 }
 
+/** 搜索结果的结构化展示数据；非搜索工具或无法结构化时返回 null，走原始文本渲染 */
+function webSearchParsed(msg: SubMessage) {
+  const content = getParsedContent(msg);
+  if (!content || (content as McpToolContent).is_error) return null;
+  return parseWebSearchResult(content);
+}
+
 /** 多模态媒体展示 url（后端已在 media.url 填充下载路径） */
 function mediaUrl(m: MultimodalMedia | null | undefined): string {
   if (!m?.url) return ''
@@ -533,8 +485,16 @@ function mediaUrl(m: MultimodalMedia | null | undefined): string {
 
 function getMcpUnpacked(msg: SubMessage) {
   const content = getParsedContent(msg);
-  if (!content) return { displayName: 'Unknown', effectiveName: 'Unknown', isMcpWrapped: false, effectiveArgs: {} as Record<string, unknown> | string, serverName: undefined as string | undefined };
+  if (!content) return { displayName: 'Unknown', effectiveName: 'Unknown', isMcpWrapped: false, isTailTool: false, isWrapped: false, effectiveArgs: {} as Record<string, unknown> | string, serverName: undefined as string | undefined };
   return unpackMcpToolCall(content);
+}
+
+/** 详情弹窗头部的包装标签：tail_tool → “尾部”；mcp_call_tool → “MCP”；否则不显示 */
+function getMcpMetaTag(msg: SubMessage): string {
+  const unpacked = getMcpUnpacked(msg);
+  if (unpacked.isTailTool) return t('chat.message.mcp.tailTool');
+  if (unpacked.isMcpWrapped) return t('chat.message.mcp.mcpTool');
+  return '';
 }
 
 function getToolDescription(msg: SubMessage): string {
@@ -549,7 +509,7 @@ function getToolDescription(msg: SubMessage): string {
 function getTabLabel(msg: SubMessage): string {
   const unpacked = getMcpUnpacked(msg);
   const name = unpacked.displayName;
-  const prefix = msg.type === 'ReviewTool' ? '⏳' : (unpacked.isMcpWrapped ? '🛜' : '🛠️');
+  const prefix = msg.type === 'ReviewTool' ? '⏳' : (unpacked.isWrapped ? '🛜' : '🛠️');
   return `${prefix} ${name}`;
 }
 
@@ -645,7 +605,7 @@ function initForms() {
 
     if (content) {
       if (msg.type === 'McpTool') {
-        const rawArgs = unpacked?.isMcpWrapped
+        const rawArgs = unpacked?.isWrapped
           ? unpacked.effectiveArgs
           : (content as McpToolContent).arguments;
         if (typeof rawArgs === 'string') {
@@ -658,7 +618,7 @@ function initForms() {
           argsObj = rawArgs as Record<string, unknown>;
         }
       } else if (msg.type === 'ReviewTool') {
-        if (unpacked?.isMcpWrapped) {
+        if (unpacked?.isWrapped) {
           argsObj = unpacked.effectiveArgs as Record<string, unknown>;
         } else {
           argsObj = (content as ReviewToolContent).arguments || {};
@@ -1019,18 +979,36 @@ h4 {
   color: var(--el-color-error);
 }
 
-.security-review-status-tag {
-  margin-bottom: 8px;
+.security-review-card {
+  margin: 0 0 16px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--el-color-success-light-5);
+  border-radius: 6px;
+  background-color: var(--el-color-success-light-9);
 }
-
-.security-review-descriptions {
-  margin-top: 12px;
+.security-review-card.is-failed {
+  border-color: var(--el-color-danger-light-5);
+  background-color: var(--el-color-danger-light-9);
 }
-
+.security-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.security-review-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
 .security-review-reason {
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.6;
   font-size: 13px;
+  color: var(--el-text-color-regular);
+  max-height: 220px;
+  overflow-y: auto;
 }
 </style>

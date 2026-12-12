@@ -13,6 +13,11 @@ export default {
     exportZip: '导出为 ZIP',
     exportZipSuccess: '导出成功',
     exportZipFailed: '导出失败',
+    collapse: '折叠资源列表',
+    expand: '展开资源列表',
+    batchDelete: '删除选中的 {count} 项',
+    batchDeleteConfirm:
+      '确定删除选中的 {count} 项吗？文件夹将连同其内部所有内容一并删除，此操作不可恢复。',
   },
   explorer: {
     uploadingCount: '正在上传 {count} 个文件...',
@@ -47,6 +52,8 @@ export default {
   },
   meta: {
     title: '基本信息',
+    collapse: '折叠信息栏',
+    expand: '展开信息栏',
     name: '名称',
     description: '描述',
     namePlaceholder: '资源名称',
@@ -80,6 +87,12 @@ export default {
     cannotDeleteActive: '无法删除当前活跃版本',
     cannotDeleteLast: '无法删除最后一个版本',
     deleteSuccess: '版本已删除',
+    selected: '已选 {count} 项',
+    deleteSelected: '删除所选 ({count})',
+    moveUp: '上移一位',
+    moveDown: '下移一位',
+    confirmDeleteBatch: '确定要删除选中的 {count} 个版本吗？此操作不可撤销。',
+    deleteBatchSuccess: '已删除 {count} 个版本',
   },
   dialog: {
     saveAsNewTitle: '另存为新版本',
@@ -105,9 +118,13 @@ export default {
     searchPlaceholder: '搜索资源名称、描述或内容...',
     regexTooltip: '启用正则表达式搜索',
     multiSelect: '多选模式',
+    recent: '最近使用',
+    recentClear: '清空',
     kbModeTip: '通过语义向量检索查找知识库切片，选中后内容将注入输入框',
     previewHeader: '预览: {name}',
     noDesc: '暂无描述',
+    noMatch: '无匹配结果',
+    selectedCount: '已选 {count} 项',
     kbMountTip: '知识库挂载说明',
     kbMountContent:
       '点击下方"提供给AI助手检索"按钮，将此知识库挂载到当前会话。AI助手将能够根据您的提问，自动检索知识库中的相关内容。',
@@ -116,6 +133,7 @@ export default {
     multiPreview: '已选择 {count} 个项目 (合并预览)',
     kbContainer: '知识库容器 (不支持预览内容)',
     noFile: '无文件内容',
+    loadingContent: '正在加载文件内容...',
   },
   action: {
     mountKbSearch: '提供给AI助手检索',
@@ -126,6 +144,7 @@ export default {
   msg: {
     typeMismatch: '只能选择类型为 {type} 的资源',
     searchFailed: '搜索失败，请稍后重试',
+    recentMissing: '该资源已不存在，已从最近使用中移除',
   },
   deletedTooltip: '此资源已被删除，请点击 X 取消选择',
   deletedNameWithId: '[已删除] {id}',

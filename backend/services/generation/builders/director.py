@@ -20,12 +20,19 @@ from backend.services.generation.core.llm_io import LLMInput, ModelConfig, RunTi
 from backend.services.generation.builders.material_loader import GenerationMaterialLoader, GenerationMaterials
 from backend.services.generation.builders.param_utils import map_model_parameters
 from backend.services.generation.builders.context_builder import MessageContextBuilder
+from backend.services.generation.graph_builders.model_factory import ModelFactory
+from backend.services.generation.worker.deepseek_file_uploader import provider_key_of
 from backend.services.generation.builders.initializers.chat_react_initializer import ChatBasedReActInitializer
 from backend.services.generation.builders.initializers.agent_react_initializer import AgentBasedReActInitializer
 from backend.services.generation.builders.initializers.deep_agent_initializer import DeepAgentInitializer
 from backend.services.generation.builders.initializers.mambo_agent_initializer import MamboAgentInitializer
 from backend.schemas.enums import WebSearchMode
 from backend.services.generation.tools.base_tool_provider import BaseToolProvider
+from backend.services.generation.tools.deepseek_web_api import (
+    WebSearchConfig,
+    is_deepseek_host,
+    normalize_deepseek_base,
+)
 
 
 class LLMInputDirector:
@@ -290,6 +297,8 @@ class LLMInputDirector:
         ):
             ws_proxy_url = materials.settings.get("proxy_url")
 
+        web_search_config = await self._resolve_web_search_config(materials, ws_proxy_url)
+
         if is_agent_mode:
             agent_type_str = materials.agent.AgentType
             if hasattr(agent_type_str, 'value'):
@@ -304,7 +313,7 @@ class LLMInputDirector:
                     enable_resource_merge=self._enable_resource_merge,
                     external_tools=self._tools,
                     web_search_mode=ws_mode,
-                    web_search_proxy_url=ws_proxy_url,
+                    web_search_config=web_search_config,
                 )
             elif agent_type_str == AgentTypeEnum.DEEP.value:
                 initializer = DeepAgentInitializer(
@@ -315,7 +324,7 @@ class LLMInputDirector:
                     enable_resource_merge=self._enable_resource_merge,
                     external_tools=self._tools,
                     web_search_mode=ws_mode,
-                    web_search_proxy_url=ws_proxy_url,
+                    web_search_config=web_search_config,
                 )
             else:
                 initializer = AgentBasedReActInitializer(
@@ -326,7 +335,7 @@ class LLMInputDirector:
                     enable_resource_merge=self._enable_resource_merge,
                     external_tools=self._tools,
                     web_search_mode=ws_mode,
-                    web_search_proxy_url=ws_proxy_url,
+                    web_search_config=web_search_config,
                 )
             base_system_prompt = materials.agent.systemPrompt or ""
         else:
@@ -338,7 +347,7 @@ class LLMInputDirector:
                 enable_resource_merge=self._enable_resource_merge,
                 external_tools=self._tools,
                 web_search_mode=ws_mode,
-                web_search_proxy_url=ws_proxy_url,
+                web_search_config=web_search_config,
             )
             base_system_prompt = materials.chat.systemPrompt or ""
 
@@ -355,6 +364,23 @@ class LLMInputDirector:
                     sub.main_model_input_modalities = agent_config.main_model_input_modalities
 
         self._providers = initializer.get_providers()
+
+        # 群成员主对话轮次：注入群邮箱工具（仅主 Agent，不进入 sub_configs/subagent）。
+        # 群上下文由调度器/桥接通过 ContextVar 安装；群外会话此处为空，行为不变。
+        from backend.services.group_chat.runtime import get_group_context
+        group_ctx = get_group_context()
+        if group_ctx is not None:
+            from backend.services.generation.tools.group_mail_tool_provider import GroupMailToolProvider
+            group_provider = GroupMailToolProvider(self.db, group_ctx)
+            self._providers.append(group_provider)
+            group_tools = await group_provider.get_tools()
+            if group_tools:
+                agent_config.tools = list(agent_config.tools or []) + group_tools
+            group_injection = group_provider.get_system_prompt_injection()
+            if group_injection:
+                extended_prompt = (
+                    extended_prompt + "\n\n" + group_injection if extended_prompt else group_injection
+                )
 
         if self._cutoff_message_id and materials.target_msg:
             for sub in materials.target_msg.sub_messages:
@@ -381,6 +407,21 @@ class LLMInputDirector:
         if self._enable_max_context_messages:
             max_context_messages = active_params.get("max_context_messages")
 
+        # 摘要中间件要求重建消息的 response_metadata.model_provider 与所用 LangChain
+        # 模型的 ls_provider 一致，才能命中 reported-token 兜底判定。此处 model 是
+        # ORM AIModel（没有 _get_ls_params），故按 worker_type 映射（与 ModelFactory
+        # 的模型类选择保持一致）。
+        usage_model_provider = ModelFactory.ls_provider_for_worker(provider.worker_type)
+
+        # DeepSeek：read 预上传的图片在 ckpt 中以 file_id 引用块存在，历史重建时用同一
+        # provider_key（api_host 与模型构造时的 base_url 同源）查询上传缓存，命中则还原为
+        # 同样的引用块（避免 base64 回灌 ckpt / 破坏上下文缓存）；非 DeepSeek 不启用。
+        deepseek_provider_key: Optional[str] = None
+        if provider.worker_type == schemas_enums.ProviderWorkerType.DEEPSEEK.value:
+            deepseek_provider_key = provider_key_of(
+                (llm_config.api_host or "").rstrip("/"), llm_config.api_key or ""
+            )
+
         context_builder = MessageContextBuilder(
             db=self.db,
             type_filter=self._type_filter,
@@ -397,7 +438,9 @@ class LLMInputDirector:
             max_context_messages=max_context_messages,
             slice_range=self._slice_range,
             head_tail=self._head_tail,
-            language=materials.settings.get("language")
+            language=materials.settings.get("language"),
+            usage_model_provider=usage_model_provider,
+            deepseek_provider_key=deepseek_provider_key
         )
 
         # DeepSeek 等需要回传 reasoning_content 的模型，将 REASONING 加入 type_filter
@@ -434,6 +477,54 @@ class LLMInputDirector:
 
     def get_providers(self) -> List[BaseToolProvider]:
         return self._providers
+
+    async def _resolve_web_search_config(
+        self,
+        materials: GenerationMaterials,
+        proxy_url: Optional[str],
+    ) -> WebSearchConfig:
+        """解析网页搜索后端配置（DuckDuckGo / DeepSeek Search）。"""
+        settings = materials.settings
+
+        provider = (settings.get("web_search_provider") or "duckduckgo").strip().lower()
+        if provider not in ("duckduckgo", "deepseek"):
+            provider = "duckduckgo"
+
+        try:
+            result_count = int(settings.get("web_search_result_count") or 10)
+        except (TypeError, ValueError):
+            result_count = 10
+
+        reader = (settings.get("web_search_reader") or "deepseek").strip().lower()
+        if reader not in ("deepseek", "local"):
+            reader = "deepseek"
+
+        config = WebSearchConfig(
+            provider=provider,
+            result_count=max(1, min(50, result_count)),
+            need_content=str(settings.get("web_search_need_content")).strip().lower() == "true",
+            reader=reader,
+            proxy_url=proxy_url,
+        )
+
+        if provider != "deepseek":
+            return config
+
+        provider_id = (settings.get("web_search_provider_id") or "").strip()
+        if not provider_id:
+            config.error = "网页搜索未配置 DeepSeek 服务商，请在全局配置的网页搜索中选择一个 DeepSeek 服务商"
+            return config
+
+        db_provider = await provider_crud.get_provider(self.db, provider_id=provider_id)
+        if not db_provider or not is_deepseek_host(db_provider.apiHost):
+            config.error = "网页搜索所选服务商的 API 地址不是 DeepSeek 官方域名（api.deepseek.com），请重新选择"
+            return config
+
+        config.api_base = normalize_deepseek_base(db_provider.apiHost)
+        config.api_key = db_provider.apiKey
+        if not config.api_key:
+            config.error = "网页搜索所选的 DeepSeek 服务商缺少 API Key"
+        return config
 
     async def _resolve_model(self, materials: GenerationMaterials) -> AIModel:
         model = None

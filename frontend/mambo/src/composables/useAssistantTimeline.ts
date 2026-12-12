@@ -1,7 +1,7 @@
 // frontend/mambo/src/composables/useAssistantTimeline.ts
 
 import { computed, ref, type Ref } from 'vue';
-import type { Message, SubMessage, ReviewToolContent, AskUserContent, TaskSubStepContent } from '@/api/types';
+import type { Message, SubMessage, ReviewToolContent, AskUserContent } from '@/api/types';
 
 /** 时间线中的一个分组：一段文本 + 跟随的工具调用 */
 export interface BubbleSectionGroup {
@@ -67,6 +67,15 @@ export function useAssistantTimeline(message: Ref<Message>, messageDisplayMode?:
       }
       // 排除 Mini_Avatar / Gal_Avatar 模式的 File 子消息（它们仅在头像或侧边栏展示，不在消息内容区展示）
       if (sm.type === 'File' && sm.config?.show_tool_mode && ['Mini_Avatar', 'Gal_Avatar'].includes(sm.config.show_tool_mode)) {
+        return false;
+      }
+      // 排除尾部工具汇总子消息（config.is_tail_tool）：不进入正文 / 时间线，改由底部折叠面板单独渲染
+      if (sm.config?.is_tail_tool === true) {
+        return false;
+      }
+      // 排除图片重跑生成记录（config.is_image_run_record）：它不参与上下文，
+      // 只在图片区域的「参数详情」里展示，不能作为新的工具气泡出现在正文
+      if (sm.config?.is_image_run_record === true) {
         return false;
       }
       return true;
@@ -257,6 +266,16 @@ export function useAssistantTimeline(message: Ref<Message>, messageDisplayMode?:
     message.value.sub_messages.filter(sm => sm.type === 'Usage')
   );
 
+  /**
+   * 尾部工具汇总子消息（config.is_tail_tool）：不参与正文 / 时间线，
+   * 仅在助手消息底部的折叠面板中渲染（见 TailToolPanel.vue）
+   */
+  const tailToolSubMessages = computed(() =>
+    message.value.sub_messages
+      .filter(sm => sm.config?.is_tail_tool === true)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+  );
+
   const zipHistorySubMessage = computed(() =>
     message.value.sub_messages.find(sm => sm.type === 'ZipHistory') || null
   );
@@ -337,31 +356,6 @@ export function useAssistantTimeline(message: Ref<Message>, messageDisplayMode?:
     message.value.sub_messages.filter(sm => sm.type === 'Error')
   );
 
-  // 6. 子代理追踪步骤：按 task_group_id 分组，供 task 工具气泡的 SubAgentPanel 使用
-  const taskSubAgentGroups = computed(() => {
-    const map = new Map<string, SubMessage[]>();
-    for (const sm of message.value.sub_messages) {
-      if (sm.type !== 'TaskSubStep') continue;
-      const gid = sm.config?.task_group_id;
-      if (!gid) continue;
-      if (!map.has(gid)) map.set(gid, []);
-      map.get(gid)!.push(sm);
-    }
-    // 组内按 step_order 排序
-    for (const msgs of map.values()) {
-      msgs.sort((a, b) => {
-        try {
-          const ca: TaskSubStepContent = JSON.parse(a.content);
-          const cb: TaskSubStepContent = JSON.parse(b.content);
-          return ca.step_order - cb.step_order;
-        } catch {
-          return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-        }
-      });
-    }
-    return map;
-  });
-
   // 5. 导出气泡状态
 
   /**
@@ -389,13 +383,13 @@ export function useAssistantTimeline(message: Ref<Message>, messageDisplayMode?:
     interleavedSections,
     isSectionMinimized,
     usageSubMessages,
+    tailToolSubMessages,
     zipHistorySubMessage,
     zipCoverageGroupIds,
     suggestSubMessage,
     errorSubMessages,
     isReasoningMinimized,
     hasPendingReviews,
-    taskSubAgentGroups,
     hasSparkMode,
     isSparkCollapsed,
     toggleSpark,

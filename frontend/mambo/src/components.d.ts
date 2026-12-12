@@ -12,6 +12,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AgentAvatar: typeof import('./components/common/AgentAvatar.vue')['default']
     AgentEditor: typeof import('./components/settings/agent/AgentEditor.vue')['default']
     AgentManager: typeof import('./components/settings/AgentManager.vue')['default']
     AgentPackageImportDialog: typeof import('./components/settings/agent/AgentPackageImportDialog.vue')['default']
@@ -29,6 +30,7 @@ declare module 'vue' {
     ChatList: typeof import('./components/chat/ChatList.vue')['default']
     ChatNavigator: typeof import('./components/chat/ChatNavigator.vue')['default']
     ChatSettingsDrawer: typeof import('./components/chat/ChatSettingsDrawer.vue')['default']
+    ChatStatusBadge: typeof import('./components/chat/ChatStatusBadge.vue')['default']
     ChatToolbar: typeof import('./components/chat/ChatToolbar.vue')['default']
     ChatUniversalEditor: typeof import('./components/common/ChatUniversalEditor.vue')['default']
     ChatWindow: typeof import('./components/chat/ChatWindow.vue')['default']
@@ -97,6 +99,16 @@ declare module 'vue' {
     ExplorerTree: typeof import('./components/common/ExplorerTree.vue')['default']
     FetchModelsDialog: typeof import('./components/settings/dialogs/FetchModelsDialog.vue')['default']
     GlobalSettings: typeof import('./components/settings/GlobalSettings.vue')['default']
+    GroupChatComposer: typeof import('./components/chat/group/GroupChatComposer.vue')['default']
+    GroupChatCreateDialog: typeof import('./components/chat/group/GroupChatCreateDialog.vue')['default']
+    GroupChatWindow: typeof import('./components/chat/group/GroupChatWindow.vue')['default']
+    GroupMailAttachments: typeof import('./components/chat/group/GroupMailAttachments.vue')['default']
+    GroupMailAttachmentViewer: typeof import('./components/chat/group/GroupMailAttachmentViewer.vue')['default']
+    GroupMailList: typeof import('./components/chat/group/GroupMailList.vue')['default']
+    GroupMailReviewPanel: typeof import('./components/chat/group/GroupMailReviewPanel.vue')['default']
+    GroupMemberPanel: typeof import('./components/chat/group/GroupMemberPanel.vue')['default']
+    ImageGenManager: typeof import('./components/settings/ImageGenManager.vue')['default']
+    ImageRunGallery: typeof import('./components/chat/message/ImageRunGallery.vue')['default']
     JsonNode: typeof import('./components/chat/dialogs/JsonNode.vue')['default']
     KnowledgeBaseConfig: typeof import('./components/settings/kb/KnowledgeBaseConfig.vue')['default']
     KnowledgeBaseFileDetail: typeof import('./components/settings/kb/KnowledgeBaseFileDetail.vue')['default']
@@ -133,9 +145,11 @@ declare module 'vue' {
     SkillFormDialog: typeof import('./components/settings/dialogs/SkillFormDialog.vue')['default']
     SkillOverview: typeof import('./components/settings/skill/SkillOverview.vue')['default']
     SubMessageItem: typeof import('./components/chat/SubMessageItem.vue')['default']
+    TailToolPanel: typeof import('./components/chat/message/TailToolPanel.vue')['default']
     TaskSubAgentPanel: typeof import('./components/chat/task/TaskSubAgentPanel.vue')['default']
     UsageInfo: typeof import('./components/chat/UsageInfo.vue')['default']
     VersionHistoryDrawer: typeof import('./components/chat/dialogs/VersionHistoryDrawer.vue')['default']
+    WebSearchResultList: typeof import('./components/chat/WebSearchResultList.vue')['default']
     ZipHistoryCard: typeof import('./components/chat/ZipHistoryCard.vue')['default']
   }
   export interface GlobalDirectives {
@@ -145,6 +159,7 @@ declare module 'vue' {
 
 // For TSX support
 declare global {
+  const AgentAvatar: typeof import('./components/common/AgentAvatar.vue')['default']
   const AgentEditor: typeof import('./components/settings/agent/AgentEditor.vue')['default']
   const AgentManager: typeof import('./components/settings/AgentManager.vue')['default']
   const AgentPackageImportDialog: typeof import('./components/settings/agent/AgentPackageImportDialog.vue')['default']
@@ -162,6 +177,7 @@ declare global {
   const ChatList: typeof import('./components/chat/ChatList.vue')['default']
   const ChatNavigator: typeof import('./components/chat/ChatNavigator.vue')['default']
   const ChatSettingsDrawer: typeof import('./components/chat/ChatSettingsDrawer.vue')['default']
+  const ChatStatusBadge: typeof import('./components/chat/ChatStatusBadge.vue')['default']
   const ChatToolbar: typeof import('./components/chat/ChatToolbar.vue')['default']
   const ChatUniversalEditor: typeof import('./components/common/ChatUniversalEditor.vue')['default']
   const ChatWindow: typeof import('./components/chat/ChatWindow.vue')['default']
@@ -230,6 +246,16 @@ declare global {
   const ExplorerTree: typeof import('./components/common/ExplorerTree.vue')['default']
   const FetchModelsDialog: typeof import('./components/settings/dialogs/FetchModelsDialog.vue')['default']
   const GlobalSettings: typeof import('./components/settings/GlobalSettings.vue')['default']
+  const GroupChatComposer: typeof import('./components/chat/group/GroupChatComposer.vue')['default']
+  const GroupChatCreateDialog: typeof import('./components/chat/group/GroupChatCreateDialog.vue')['default']
+  const GroupChatWindow: typeof import('./components/chat/group/GroupChatWindow.vue')['default']
+  const GroupMailAttachments: typeof import('./components/chat/group/GroupMailAttachments.vue')['default']
+  const GroupMailAttachmentViewer: typeof import('./components/chat/group/GroupMailAttachmentViewer.vue')['default']
+  const GroupMailList: typeof import('./components/chat/group/GroupMailList.vue')['default']
+  const GroupMailReviewPanel: typeof import('./components/chat/group/GroupMailReviewPanel.vue')['default']
+  const GroupMemberPanel: typeof import('./components/chat/group/GroupMemberPanel.vue')['default']
+  const ImageGenManager: typeof import('./components/settings/ImageGenManager.vue')['default']
+  const ImageRunGallery: typeof import('./components/chat/message/ImageRunGallery.vue')['default']
   const JsonNode: typeof import('./components/chat/dialogs/JsonNode.vue')['default']
   const KnowledgeBaseConfig: typeof import('./components/settings/kb/KnowledgeBaseConfig.vue')['default']
   const KnowledgeBaseFileDetail: typeof import('./components/settings/kb/KnowledgeBaseFileDetail.vue')['default']
@@ -266,8 +292,10 @@ declare global {
   const SkillFormDialog: typeof import('./components/settings/dialogs/SkillFormDialog.vue')['default']
   const SkillOverview: typeof import('./components/settings/skill/SkillOverview.vue')['default']
   const SubMessageItem: typeof import('./components/chat/SubMessageItem.vue')['default']
+  const TailToolPanel: typeof import('./components/chat/message/TailToolPanel.vue')['default']
   const TaskSubAgentPanel: typeof import('./components/chat/task/TaskSubAgentPanel.vue')['default']
   const UsageInfo: typeof import('./components/chat/UsageInfo.vue')['default']
   const VersionHistoryDrawer: typeof import('./components/chat/dialogs/VersionHistoryDrawer.vue')['default']
+  const WebSearchResultList: typeof import('./components/chat/WebSearchResultList.vue')['default']
   const ZipHistoryCard: typeof import('./components/chat/ZipHistoryCard.vue')['default']
 }

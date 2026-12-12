@@ -1,5 +1,5 @@
 <template>
-  <div class="code-block-container">
+  <div class="code-block-container" ref="containerRef">
     <div v-if="showHeader" class="code-block-header">
       <span class="language-name">{{ language || 'text' }}</span>
       <div class="actions">
@@ -115,7 +115,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElImageViewer } from 'element-plus'
 import type { PropType } from 'vue'
@@ -131,6 +131,9 @@ interface CodeBlockRange {
 }
 
 const DEFAULT_COLLAPSE_THRESHOLD = 20
+// 高亮硬上限：超过此规模即使展开也不做高亮，避免单块瞬间生成上万 <span> 造成卡顿
+const HARD_HIGHLIGHT_MAX_LINES = 2000
+const HARD_HIGHLIGHT_MAX_CHARS = 100_000
 
 const props = defineProps({
   code: {
@@ -161,6 +164,11 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
+  /** 外部（如文件外层容器）控制的折叠状态：折叠时不做高亮，展开后再高亮 */
+  collapsed: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits<{
@@ -186,6 +194,13 @@ const mermaidSvg = ref<string>('')
 const mermaidError = ref<string>('')
 const showSvgPreview = ref(false)
 const showMermaidPreview = ref(false)
+
+// 懒高亮：仅在代码块接近视口时才做 highlight.js 分词。
+// 会话中内联渲染的大附件若全量高亮会产生数万 <span>（曾占 DOM 85%），
+// 是滚动卡顿的主因之一。
+const containerRef = ref<HTMLElement | null>(null)
+const codeVisible = ref(false)
+let highlightObserver: IntersectionObserver | null = null
 
 const svgDataUrl = computed(() => {
   if (!isSvg.value || !props.code) return ''
@@ -265,18 +280,29 @@ onMounted(() => {
   if (isMermaid.value) {
     renderMermaid()
   }
-  applyHighlight()
+  setupLazyHighlight()
+})
+
+onBeforeUnmount(() => {
+  if (highlightObserver) {
+    highlightObserver.disconnect()
+    highlightObserver = null
+  }
 })
 
 watch(() => props.code, () => {
   if (isMermaid.value && (props.closed || !props.isGenerating)) {
     renderMermaid()
   }
-  applyHighlight()
+  // 内容变化：重置高亮缓存并回到纯文本占位，再按当前条件决定是否高亮
+  highlightDone = false
+  highlightedCode.value = escapeHtml(props.code)
+  maybeHighlight()
 })
 
 watch(() => props.language, () => {
-  applyHighlight()
+  highlightDone = false
+  maybeHighlight()
 })
 
 watch(() => props.isGenerating, (generating) => {
@@ -304,6 +330,18 @@ function escapeHtml(text: string): string {
 
 const highlightedCode = ref<string>(escapeHtml(props.code))
 let highlightSeq = 0
+// 当前 code 是否已完成高亮（缓存标记：展开/折叠来回切换不重复分词）
+let highlightDone = false
+
+/** 有效折叠：自身折叠（正文代码块）或外层容器折叠（文件文本块） */
+function isEffectivelyCollapsed(): boolean {
+  return isCollapsed.value || props.collapsed
+}
+
+/** 超过硬上限则放弃高亮，始终用纯文本，避免超大单块生成海量 <span> */
+function exceedsHighlightCap(): boolean {
+  return totalLines.value > HARD_HIGHLIGHT_MAX_LINES || props.code.length > HARD_HIGHLIGHT_MAX_CHARS
+}
 
 const applyHighlight = async () => {
   const seq = ++highlightSeq
@@ -325,12 +363,53 @@ const applyHighlight = async () => {
     } else {
       value = hljs.highlight(props.code, { language: 'plaintext', ignoreIllegals: true }).value
     }
-    if (seq === highlightSeq) highlightedCode.value = value
+    if (seq === highlightSeq) {
+      highlightedCode.value = value
+      highlightDone = true
+    }
   } catch (e) {
     // 高亮库加载失败时回退为纯文本转义，保证代码可读
     if (seq === highlightSeq) highlightedCode.value = escapeHtml(props.code)
   }
 }
+
+/**
+ * 统一的高亮入口：仅在「已接近视口 + 未折叠 + 未超硬上限 + 尚未高亮」时执行。
+ * - 折叠态保持纯文本占位（1 个文本节点，开销极低），展开后再高亮 → 大幅减少常驻 <span>。
+ * - highlightDone 作为缓存标记，展开/收起反复切换不重复分词。
+ */
+function maybeHighlight() {
+  if (highlightDone) return
+  if (isMermaid.value || isSvg.value) return
+  if (!codeVisible.value) return
+  if (isEffectivelyCollapsed()) return
+  if (exceedsHighlightCap()) return
+  applyHighlight()
+}
+
+/**
+ * 懒高亮调度：代码块接近视口时记录可见并尝试高亮。
+ */
+function setupLazyHighlight() {
+  if (typeof IntersectionObserver === 'undefined' || !containerRef.value) {
+    codeVisible.value = true
+    maybeHighlight()
+    return
+  }
+  highlightObserver = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) {
+      codeVisible.value = true
+      maybeHighlight()
+      highlightObserver?.disconnect()
+      highlightObserver = null
+    }
+  }, { root: null, rootMargin: '400px 0px', threshold: 0 })
+  highlightObserver.observe(containerRef.value)
+}
+
+// 折叠状态变化（自身或外层）：展开时补做高亮
+watch(isCollapsed, () => maybeHighlight())
+watch(() => props.collapsed, () => maybeHighlight())
 
 watch(
   () => props.isGenerating,
@@ -398,6 +477,7 @@ const closeMermaidPreview = () => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 4px 12px;
   background-color: rgba(255, 255, 255, 0.05);
   height: 32px;
@@ -407,11 +487,16 @@ const closeMermaidPreview = () => {
   font-size: 12px;
   color: #ccc;
   font-family: 'Courier New', Courier, monospace;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .actions {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 4px;
 }
 
@@ -441,6 +526,8 @@ const closeMermaidPreview = () => {
   max-height: 800px;
   overflow: auto;
   transition: max-height 0.25s ease-out;
+  /* 隔离代码块内部布局，滚动/内容变化不波及其他块 */
+  contain: layout style;
 }
 
 .code-block-content.collapsed {

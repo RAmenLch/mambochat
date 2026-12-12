@@ -12,6 +12,8 @@
       @select-version="loadVersionIntoEditor"
       @set-active="handleSetActiveVersion"
       @toggle-kb-view="toggleKbView"
+      @delete-version="handleDeleteVersion"
+      @move-version="handleMoveVersion"
     />
 
     <!-- 2. 主内容区域 -->
@@ -96,7 +98,9 @@
                         :src="fileDownloadUrl"
                         fit="contain"
                         class="preview-image"
+                        :style="imageBoxStyle"
                         :preview-src-list="[fileDownloadUrl]"
+                        @load="onImageLoad"
                        />
                        <el-icon v-else :size="60" class="file-icon"><Document /></el-icon>
                     </div>
@@ -262,6 +266,7 @@ import { useResourceStore } from '@/stores/resourceStore'
 import { uploadResourceFile } from '@/api/kbService'
 import type { ResourceWithVersions, ResourceVersion, ResourceVersionCreate } from '@/api/types'
 import ResourceUniversalEditor from '@/components/common/ResourceUniversalEditor.vue'
+import { useImageAspectBox } from '@/composables/useImageAspectBox'
 import MobileResourceVersionBar from './MobileResourceVersionBar.vue'
 import MobileKnowledgeBaseFileDetail from './MobileKnowledgeBaseFileDetail.vue'
 
@@ -334,6 +339,10 @@ const fileDownloadUrl = computed(() => {
   return currentFileInfo.value?.url ?? ''
 })
 
+const { boxStyle: imageBoxStyle, onImageLoad } = useImageAspectBox(fileDownloadUrl, {
+  maxHeight: 240,
+})
+
 const isFormDirty = computed(() => {
   const original = props.resource
   if (!original) return false
@@ -396,6 +405,11 @@ watch(
       } else {
         if (newSelection.kb_id !== oldSelection?.kb_id) {
           viewMode.value = 'editor'
+        }
+        // 详情刷新后（如删除版本），正在查看的版本可能已不存在，需回退到活跃版本
+        const viewingVersion = loadedVersionInEditor.value
+        if (viewingVersion && !newSelection.versions?.some((v) => v.id === viewingVersion.id)) {
+          loadedVersionInEditor.value = null
         }
         if (!loadedVersionInEditor.value) {
           resetForm()
@@ -577,6 +591,41 @@ async function handleSetActiveVersion(versionId: string) {
     await resourceStore.setActiveResourceVersion(props.resource.id, versionId)
     ElMessage.success(t('resource.version.switchSuccess'))
   } catch {}
+}
+
+/** 删除单个版本（活跃版本/最后一个版本由后端与调用方一并拦截） */
+async function handleDeleteVersion(versionId: string) {
+  if (!props.resource) return
+  const version = props.resource.versions?.find(v => v.id === versionId)
+  if (!version) return
+  try {
+    await ElMessageBox.confirm(
+      t('resource.version.confirmDelete', { name: version.name }),
+      t('resource.version.delete'),
+      { type: 'warning', confirmButtonText: t('common.action.confirm'), cancelButtonText: t('common.action.cancel') }
+    )
+  } catch {
+    return
+  }
+  await resourceStore.deleteVersion(props.resource.id, versionId)
+  ElMessage.success(t('resource.version.deleteSuccess'))
+}
+
+/** 触屏无拖拽排序：以上移/下移按钮调整版本顺序 */
+async function handleMoveVersion(payload: { versionId: string; direction: 'up' | 'down' }) {
+  if (!props.resource) return
+  const versions = [...(props.resource.versions || [])]
+  const index = versions.findIndex(v => v.id === payload.versionId)
+  if (index < 0) return
+  const target = payload.direction === 'up' ? index - 1 : index + 1
+  if (target < 0 || target >= versions.length) return
+
+  const [moved] = versions.splice(index, 1)
+  versions.splice(target, 0, moved)
+  await resourceStore.reorderVersions(
+    props.resource.id,
+    versions.map((v, idx) => ({ id: v.id, sortOrder: idx })),
+  )
 }
 
 function openNewVersionDialog() {
@@ -939,7 +988,7 @@ async function handleConfirmNewVersion() {
 
 .preview-image {
   max-width: 100%;
-  max-height: 180px;
+  display: block;
 }
 
 .file-info {

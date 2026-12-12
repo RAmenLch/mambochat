@@ -14,7 +14,7 @@
           <el-input v-model.trim="form.name" :placeholder="$t('chat.settings.namePlaceholder')" />
         </el-form-item>
         <el-form-item :label="$t('chat.settings.bindAgent')">
-          <el-select v-model="form.agentId" style="width: 100%">
+          <el-select v-model="form.agentId" style="width: 100%" :disabled="!!chatData.memberAlias">
             <el-option
               v-for="agent in agentOptions"
               :key="agent.value"
@@ -34,10 +34,10 @@
 
           <div class="preview-section">
             <div class="agent-header">
-              <el-avatar
+              <AgentAvatar
                 :size="48"
-                :src="resolveFileUrl(selectedAgent.agentAvatarUrl) || ''"
-                :icon="User"
+                :name="selectedAgent.name"
+                :src="resolveFileUrl(selectedAgent.agentAvatarUrl)"
                 class="agent-avatar"
               />
               <div class="agent-title-info">
@@ -216,7 +216,7 @@
                   :title="sub.name !== t('common.status.unknownAgent') ? $t('common.action.edit') : $t('resource.deletedTooltip')"
                 >
                   <div class="tag-inner">
-                    <el-avatar v-if="sub.avatar && sub.name !== t('common.status.unknownAgent')" :size="14" :src="resolveFileUrl(sub.avatar) ?? undefined" class="tag-avatar" />
+                    <AgentAvatar v-if="sub.name !== t('common.status.unknownAgent')" :size="14" :name="sub.name" :src="resolveFileUrl(sub.avatar)" class="tag-avatar" />
                     <el-icon v-else><User /></el-icon>
                     <span>{{ sub.name === t('common.status.unknownAgent') ? sub.name + ' (ID: ' + sub.id.substring(0, 8) + '...)' : sub.name }}</span>
                   </div>
@@ -265,6 +265,10 @@
                   <span v-else>{{ $t('common.status.disabled') }}</span>
                 </span>
               </div>
+              <div class="info-item">
+                <span class="info-label">{{ $t('agent.mcpThreshold') }}:</span>
+                <span class="info-value">{{ mamboPreview.mcpThreshold }}</span>
+              </div>
             </div>
             <div v-if="mamboPreview.memoryEnabled && displayMemoryResources.length > 0" class="ext-item" style="margin-top: 12px;">
               <div class="ext-label">{{ $t('agent.memoryResources') }}:</div>
@@ -295,9 +299,14 @@
           </div>
 
           <!-- Mambo 任务循环预览 -->
-          <div class="preview-section" v-if="goalLoopPreview">
-            <div class="section-title"><el-icon><Aim /></el-icon> {{ $t('agent.goalLoop.title') }}</div>
-            <div class="info-grid">
+          <div class="preview-section" v-if="selectedAgent.AgentType === 'Mambo'">
+            <div class="section-title">
+              <el-icon><Aim /></el-icon> {{ $t('agent.goalLoop.title') }}
+              <el-tag size="small" effect="light" :type="goalLoopPreview ? 'success' : 'info'">
+                {{ goalLoopPreview ? t('common.status.enabled') : t('common.status.disabled') }}
+              </el-tag>
+            </div>
+            <div class="info-grid" v-if="goalLoopPreview">
               <div class="info-item">
                 <span class="info-label">{{ $t('agent.goalLoop.mode') }}:</span>
                 <span class="info-value">{{ goalLoopModeLabel }}</span>
@@ -311,7 +320,7 @@
                 <span class="info-value">{{ goalLoopPreview.blocked_threshold }}</span>
               </div>
             </div>
-            <template v-if="goalLoopPreview.mode === 'preset'">
+            <template v-if="goalLoopPreview && goalLoopPreview.mode === 'preset'">
               <div class="info-item goal-objective-item" v-if="goalLoopPreview.objective">
                 <span class="info-label">{{ $t('agent.goalLoop.objective') }}:</span>
                 <span class="info-value goal-objective">{{ goalLoopPreview.objective }}</span>
@@ -353,6 +362,77 @@
             </div>
           </div>
 
+          <!-- Mambo 尾部工具调用预览 -->
+          <div class="preview-section" v-if="selectedAgent.AgentType === 'Mambo' && tailToolPreview">
+            <div class="section-title">
+              <el-icon><Finished /></el-icon> {{ $t('agent.tailTool.title') }}
+              <el-tag size="small" effect="light" :type="tailToolPreview.enabled ? 'success' : 'info'">
+                {{ tailToolPreview.enabled ? t('common.status.enabled') : t('common.status.disabled') }}
+              </el-tag>
+            </div>
+            <div class="info-grid" v-if="tailToolPreview.enabled">
+              <div class="info-item">
+                <span class="info-label">{{ $t('agent.tailTool.failMode') }}:</span>
+                <span class="info-value">{{ tailToolFailModeLabel }}</span>
+              </div>
+              <div class="info-item">
+                <span class="info-label">{{ $t('agent.tailTool.maxRounds') }}:</span>
+                <span class="info-value">{{ tailToolPreview.max_rounds ?? 1 }}</span>
+              </div>
+              <div class="info-item" v-if="tailToolPreview.fail_mode === 'message' && tailToolPreview.fail_message">
+                <span class="info-label">{{ $t('agent.tailTool.failMessage') }}:</span>
+                <span class="info-value">{{ tailToolPreview.fail_message }}</span>
+              </div>
+            </div>
+            <div v-if="tailToolPreview.enabled && tailToolPreview.tasks && tailToolPreview.tasks.length > 0" class="ext-item" style="margin-top: 12px;">
+              <div class="ext-label">{{ $t('agent.tailTool.tasks') }}:</div>
+              <div class="ext-tags">
+                <el-tag v-for="task in tailToolPreview.tasks" :key="task.name" size="small" type="primary" effect="light" :title="task.instruction || ''">
+                  {{ task.name }}
+                </el-tag>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mambo 生图工具预览 -->
+          <div class="preview-section" v-if="selectedAgent.AgentType === 'Mambo' && imageGenPreview">
+            <div class="section-title">
+              <el-icon><Picture /></el-icon> {{ $t('agent.imageGenEnable') }}
+              <el-tag size="small" effect="light" :type="imageGenPreview.enabled ? 'success' : 'info'">
+                {{ imageGenPreview.enabled ? t('common.status.enabled') : t('common.status.disabled') }}
+              </el-tag>
+            </div>
+            <div class="info-grid" v-if="imageGenPreview.enabled">
+              <div class="info-item">
+                <span class="info-label">{{ $t('agent.imageGenConfigs') }}:</span>
+                <span class="info-value">{{ imageGenConfigNames || $t('common.none') }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mambo 多模态描述预览 -->
+          <div class="preview-section" v-if="selectedAgent.AgentType === 'Mambo' && multimodalPreview">
+            <div class="section-title">
+              <el-icon><View /></el-icon> {{ $t('agent.multimodalDescriber') }}
+              <el-tag size="small" effect="light" :type="multimodalPreview.enabled ? 'success' : 'info'">
+                {{ multimodalPreview.enabled ? t('common.status.enabled') : t('common.status.disabled') }}
+              </el-tag>
+            </div>
+            <div class="info-grid" v-if="multimodalPreview.enabled">
+              <div class="info-item">
+                <span class="info-label">{{ $t('agent.multimodalDescriberReadTimeout') }}:</span>
+                <span class="info-value">{{ multimodalPreview.read_timeout ?? 60 }}</span>
+              </div>
+              <div class="info-item" v-for="item in multimodalModelItems" :key="item.label">
+                <span class="info-label">{{ item.label }}:</span>
+                <span class="info-value">{{ item.value }}</span>
+              </div>
+            </div>
+            <div v-if="multimodalPreview.enabled && multimodalModelItems.length === 0" class="ext-empty" style="margin-top: 12px;">
+              {{ $t('agent.multimodalDescriberEmpty') }}
+            </div>
+          </div>
+
         </div>
       </el-scrollbar>
       <div v-else class="empty-agent-preview">
@@ -374,7 +454,7 @@ import { reactive, watch, computed, ref, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { User, Cpu, Document, MagicStick, Collection, Connection, Monitor, Setting, WarningFilled, Aim, QuestionFilled } from '@element-plus/icons-vue';
+import { User, Cpu, Document, MagicStick, Collection, Connection, Monitor, Setting, WarningFilled, Aim, QuestionFilled, Finished, Picture, View } from '@element-plus/icons-vue';
 import { resolveFileUrl } from '@/services/electronUrl';
 
 import { useAgentStore } from '@/stores/agentStore';
@@ -382,10 +462,22 @@ import { useProviderStore } from '@/stores/providerStore';
 import { useMcpStore } from '@/stores/mcpStore';
 import { useBackendStore } from '@/stores/backendStore';
 import { useSystemConfigStore } from '@/stores/systemConfigStore';
+import { useImageGenStore } from '@/stores/imageGenStore';
 import { getResourceDetails } from '@/api/resourceService';
 import { updateAgent } from '@/api/agentService';
-import type { Chat, ChatUpdate, Resource, Agent, GoalLoopConfig, LLMParameterDefinition } from '@/api/types';
+import type {
+  Chat,
+  ChatUpdate,
+  Resource,
+  Agent,
+  GoalLoopConfig,
+  LLMParameterDefinition,
+  ImageGenConfigRef,
+  MultimodalDescriberConfig,
+  TailToolConfig,
+} from '@/api/types';
 import MountedResourceTags from '@/components/common/MountedResourceTags.vue';
+import AgentAvatar from '@/components/common/AgentAvatar.vue';
 import { isDefaultChatName } from '@/utils/chatName';
 
 const props = defineProps<{
@@ -406,6 +498,7 @@ const providerStore = useProviderStore();
 const mcpStore = useMcpStore();
 const backendStore = useBackendStore();
 const systemConfigStore = useSystemConfigStore();
+const imageGenStore = useImageGenStore();
 
 const form = reactive({
   name: '',
@@ -514,9 +607,14 @@ const displaySubAgents = computed(() => {
 });
 
 // --- Mambo 专属配置预览 ---
-const mamboPreview = computed(() => {
+/** Agent 未落库 agentParameters 时按默认值渲染，避免整块预览缺失 */
+const mamboParams = computed<Record<string, any> | null>(() => {
   if (!selectedAgent.value || selectedAgent.value.AgentType !== 'Mambo') return null;
-  const params = (selectedAgent.value as any).agentParameters;
+  return (selectedAgent.value as any).agentParameters ?? {};
+});
+
+const mamboPreview = computed(() => {
+  const params = mamboParams.value;
   if (!params) return null;
   return {
     generalPurpose: params.include_general_purpose ?? false,
@@ -527,13 +625,14 @@ const mamboPreview = computed(() => {
     summaryEnabled: params.enable_summarization ?? false,
     summaryConfig: params.summarization_config ?? null,
     versionControlEnabled: params.version_control?.enabled ?? false,
+    mcpThreshold: params.mcp_direct_tool_threshold ?? 15,
   };
 });
 
 const securityReviewPreview = computed(() => {
-  if (!selectedAgent.value || selectedAgent.value.AgentType !== 'Mambo') return null;
-  const params = (selectedAgent.value as any).agentParameters;
-  const sr = params?.security_review;
+  const params = mamboParams.value;
+  if (!params) return null;
+  const sr = params.security_review;
   if (!sr) {
     return { enabled: false, model_id: null, model_name: '', system_prompt: null, review_tools: null };
   }
@@ -552,9 +651,63 @@ const securityReviewPreview = computed(() => {
 });
 
 const goalLoopPreview = computed<GoalLoopConfig | null>(() => {
-  if (!selectedAgent.value || selectedAgent.value.AgentType !== 'Mambo') return null;
-  const params = (selectedAgent.value as any).agentParameters;
-  return params?.goal_loop ?? null;
+  return mamboParams.value?.goal_loop ?? null;
+});
+
+const tailToolPreview = computed<TailToolConfig | null>(() => {
+  const params = mamboParams.value;
+  if (!params) return null;
+  return params.tail_tool ?? { enabled: false, fail_mode: 'silent', fail_message: null, tasks: [], max_rounds: 1 };
+});
+
+const tailToolFailModeLabel = computed(() => {
+  const mode = tailToolPreview.value?.fail_mode;
+  if (mode === 'message') return t('agent.tailTool.failModeMessage');
+  return t('agent.tailTool.failModeSilent');
+});
+
+const imageGenPreview = computed<ImageGenConfigRef | null>(() => {
+  const params = mamboParams.value;
+  if (!params) return null;
+  return params.image_gen ?? { enabled: false, configIds: [] };
+});
+
+const imageGenConfigNames = computed(() => {
+  const ids = imageGenPreview.value?.configIds ?? [];
+  return ids
+    .map(id => imageGenStore.configs.find(c => c.id === id)?.name)
+    .filter(Boolean)
+    .join(' / ');
+});
+
+const multimodalPreview = computed<MultimodalDescriberConfig | null>(() => {
+  const params = mamboParams.value;
+  if (!params) return null;
+  return params.multimodal_describer ?? {
+    enabled: false,
+    image_model_id: null,
+    audio_model_id: null,
+    video_model_id: null,
+    file_model_id: null,
+    read_timeout: 60,
+  };
+});
+
+const multimodalModelItems = computed<Array<{ label: string; value: string }>>(() => {
+  const cfg = multimodalPreview.value;
+  if (!cfg) return [];
+  const bindings: Array<{ label: string; id?: string | null }> = [
+    { label: t('agent.multimodalDescriberImageLabel'), id: cfg.image_model_id },
+    { label: t('agent.multimodalDescriberAudioLabel'), id: cfg.audio_model_id },
+    { label: t('agent.multimodalDescriberVideoLabel'), id: cfg.video_model_id },
+    { label: t('agent.multimodalDescriberFileLabel'), id: cfg.file_model_id },
+  ];
+  return bindings
+    .filter(binding => !!binding.id)
+    .map(binding => ({
+      label: binding.label,
+      value: providerStore.allModels.find(m => m.id === binding.id)?.name ?? String(binding.id),
+    }));
 });
 
 const goalLoopModeLabel = computed(() => {
@@ -592,6 +745,9 @@ onMounted(() => {
   }
   if (backendStore.backendList.length === 0) {
     backendStore.fetchBackends();
+  }
+  if (imageGenStore.configs.length === 0) {
+    imageGenStore.fetchConfigs();
   }
 });
 
@@ -775,7 +931,11 @@ async function handleSaveSettings() {
     }
   }
 
-  const payload: ChatUpdate = { agentId: form.agentId };
+  const payload: ChatUpdate = {};
+  // 群成员会话的 Agent 绑定固定，回传 agentId 会被后端整单拒绝；仅名称可改
+  if (!props.chatData.memberAlias) {
+    payload.agentId = form.agentId;
+  }
   // 与 header 一致:输入等于当前显示标题 = 未修改 → 不提交 name,保留后端默认 Key
   const displayTitle = isDefaultChatName(props.chatData.name) ? t('chat.sidebar.initChatName') : props.chatData.name;
   if (form.name && form.name.trim() !== displayTitle) {
@@ -785,10 +945,16 @@ async function handleSaveSettings() {
 };
 
 const openAgentSettings = (agentId: string) => {
-  router.push({
+  const target = router.resolve({
     path: '/settings',
     query: { tab: 'agentManager', agentId }
   });
+  // 桌面端为单窗口应用（无标签页，window.open 会被转交系统浏览器），保持原窗口跳转
+  if (window.electronAPI) {
+    router.push(target.fullPath);
+    return;
+  }
+  window.open(target.href, '_blank', 'noopener');
 };
 </script>
 

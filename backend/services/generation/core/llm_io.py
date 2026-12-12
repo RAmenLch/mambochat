@@ -1,7 +1,7 @@
 # backend/services/generation/core/llm_io.py
 
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Union
+from typing import List, Dict, Any, Optional, Union, Literal
 
 from mambo_agents.middleware.summarization import SummarizationEvent
 from langchain_core.messages import BaseMessage
@@ -153,6 +153,11 @@ class SecurityReviewAgentConfig(BaseModel):
         None,
         description="审核 agent 最大步数（仅 review_mode='agent' 生效）。None 时使用默认值 10"
     )
+    language: Optional[Literal["zh", "en"]] = Field(
+        None,
+        description="审核解释文本语言（zh/en），由 Initializer 从系统语言设置映射填充。"
+                    "None 时使用中间件内置提示词语言"
+    )
 
 
 class AgentConfig(BaseModel):
@@ -215,6 +220,10 @@ class AgentConfig(BaseModel):
         default=False,
         description="是否启用 general-purpose 子代理（仅 Mambo Agent 有效）"
     )
+    max_continue_attempts: int = Field(
+        default=3,
+        description="task 断点续连的最大链深度（1 次初始执行 + N 次续连，仅 Mambo Agent 有效）"
+    )
     enable_summarization: bool = Field(
         default=False,
         description="是否启用对话摘要/压缩（仅 Mambo Agent 有效）"
@@ -245,6 +254,17 @@ class AgentConfig(BaseModel):
     enable_show: bool = Field(
         default=True,
         description="是否启用 show 工具（展示文件/图片给用户，仅 Mambo Agent 有效）"
+    )
+    image_gen_standards: Optional[List[Any]] = Field(
+        default=None,
+        description="生图标准实现列表（ImageGenEntry，按 Agent 配置顺序，第一个为该工具的默认）。"
+                    "由 initializer 依据生图配置构建，builder 消费以注册生图工具中间件。"
+                    "为空时不启用"
+    )
+    image_gen_tools: Optional[List[str]] = Field(
+        default=None,
+        description="本次要注册的生图工具名集合（由各生图配置的两个开关取并集决定）。"
+                    "None 时按契约三件套兜底"
     )
     memory_resource_roots: Optional[Dict[str, str]] = Field(
         default=None,
@@ -287,6 +307,17 @@ class AgentConfig(BaseModel):
         default=None,
         description="任务循环配置（仅 Mambo Agent 有效）。由 Initializer 填充，Builder 消费以创建 GoalLoopMiddleware。"
                     "结构: {mode, max_rounds, objective, conditions, blocked_threshold}"
+    )
+    tail_tool_config: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="尾部工具调用配置（TailToolMiddleware）。由 Initializer 填充，Builder 消费。"
+                    "结构: {enabled, tasks: [{name, instruction}], tools: [工具], "
+                    "fail_mode, fail_message, trigger_prompt, execute_tools}"
+    )
+    enable_suggest: bool = Field(
+        default=False,
+        description="是否启用回复建议。启用后由 Builder 构造 suggest 尾部工具"
+                    "（TailToolMiddleware 在每轮收尾后调用），不再挂载 SuggestToolProvider。"
     )
 
 

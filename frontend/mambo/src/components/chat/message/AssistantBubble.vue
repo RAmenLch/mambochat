@@ -209,24 +209,48 @@
         </div>
       </div>
 
+      <!-- 生图区域：同一次生成的多图编为一组，重跑的多次生成用左右箭头切换（不参与上下文） -->
+      <ImageRunGallery
+        v-for="slot in imageSlots"
+        :key="slot.slotId"
+        :slot="slot"
+        :parent-message="message"
+        @open-tool-dialog="(toolId) => $emit('open-tool-dialog', toolId)"
+        @edit-file="(file) => $emit('edit-file', file)"
+      />
+
+      <!-- 尾部工具汇总面板（config.is_tail_tool，不参与正文/时间线；默认折叠） -->
+      <TailToolPanel
+        v-if="tailToolSubMessages.length > 0"
+        :sub-messages="tailToolSubMessages"
+        :parent-message="message"
+        @open-tool-dialog="(toolId) => $emit('open-tool-dialog', toolId)"
+      />
+
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { storeToRefs } from 'pinia';
-import type { Message, SubMessage, ErrorContent, FileResponse } from '@/api/types';
+import type { Message, SubMessage, FileResponse } from '@/api/types';
 import { useAssistantTimeline, type BubbleSectionGroup } from '@/composables/useAssistantTimeline';
+import { useImageRuns } from '@/composables/useImageRuns';
 import { useChatInteractionStore } from '@/stores/chatInteractionStore';
 import { useChatSessionStore } from '@/stores/chatSessionStore';
+import { usePendingFileStore } from '@/stores/pendingFileStore';
 import { useAgentStore } from '@/stores/agentStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import BubbleSectionGroupComponent from './BubbleSectionGroup.vue';
+import TailToolPanelComponent from './TailToolPanel.vue';
+import ImageRunGallery from './ImageRunGallery.vue';
+import { parseErrorMessage, parseErrorStackTrace } from '@/utils/errorMessage';
 import { Cpu, Minus, FullScreen, ArrowUpBold, ArrowDownBold, ArrowRight, ArrowDown, Loading, Warning, Check, Opportunity, View, RefreshRight } from '@element-plus/icons-vue';
 
 const BubbleSectionGroup = BubbleSectionGroupComponent;
+const TailToolPanel = TailToolPanelComponent;
 
 const props = defineProps<{
   message: Message;
@@ -251,6 +275,45 @@ const { globalSettings } = storeToRefs(settingsStore);
 const messageRef = computed(() => props.message);
 const messageDisplayMode = computed(() => globalSettings.value.message_display_mode ?? 'interleaved');
 
+// 生图"按次编组"：已归入图片区域的 File 子消息不再由正文分组渲染
+const { imageSlots, galleryFileIds } = useImageRuns(messageRef);
+const timelineMessageRef = computed<Message>(() => {
+  if (galleryFileIds.value.size === 0) return props.message;
+  return {
+    ...props.message,
+    sub_messages: props.message.sub_messages.filter(sm => !galleryFileIds.value.has(sm.id)),
+  };
+});
+
+// 归入图片区域的待生成文件不会渲染正文卡片，SSE 订阅需要在这里代为注册，
+// 否则后台轮询器不会启动、图片永远等不到
+const pendingFileStore = usePendingFileStore();
+const galleryPendingIds = computed(() =>
+  imageSlots.value
+    .flatMap(slot => slot.runs.flatMap(run => run.pendingFiles))
+    .filter(sm => sm.status === 'waiting')
+    .map(sm => sm.id),
+);
+
+watch(
+  galleryPendingIds,
+  (ids, oldIds) => {
+    for (const id of ids) {
+      if (!oldIds?.includes(id)) {
+        pendingFileStore.register(id, { onReady() {}, onTimeout() {} });
+      }
+    }
+    for (const id of oldIds ?? []) {
+      if (!ids.includes(id)) pendingFileStore.unregister(id);
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  for (const id of galleryPendingIds.value) pendingFileStore.unregister(id);
+});
+
 const {
   reasoningSection,
   normalSection,
@@ -263,7 +326,8 @@ const {
   hasSparkMode,
   isSparkCollapsed,
   toggleSpark,
-} = useAssistantTimeline(messageRef, messageDisplayMode);
+  tailToolSubMessages,
+} = useAssistantTimeline(timelineMessageRef, messageDisplayMode);
 
 const isBubbleCollapsed = ref(false);
 
@@ -314,75 +378,6 @@ function sectionHasZipCoverage(section: { groups: BubbleSectionGroup[] }): boole
 
 // --- Error Section Logic ---
 const expandedErrorId = ref<string | null>(null);
-
-const ERROR_TYPE_PREFIX = /^(?:RuntimeError|ValueError|Exception|OSError|KeyError|TypeError|AttributeError|IndexError|ConnectionError|TimeoutError):\s*/;
-
-const ERROR_EXACT_MAP: Record<string, string> = {
-  '模型未返回任何摘要内容': 'chat.message.errorZipNoSummary',
-  'DDG 返回了验证码页面，请稍后重试': 'chat.message.errorWebSearchCaptcha',
-  '会话未配置模型': 'chat.message.errorNoModelConfigured',
-};
-
-const ERROR_PREFIX_MATCHES: Array<{
-  prefix: string;
-  key: string;
-  extract?: (body: string) => Record<string, string>;
-}> = [
-  {
-    prefix: '不支持的读取策略: ',
-    key: 'chat.message.errorWebSearchStrategy',
-    extract: (body) => ({ strategy: body.slice('不支持的读取策略: '.length).split('，')[0] }),
-  },
-  {
-    prefix: '未能从全局设置 ',
-    key: 'chat.message.errorModelConfigNotFound',
-    extract: (body) => ({ keys: body.slice('未能从全局设置 '.length).split(' 中找到')[0] }),
-  },
-  {
-    prefix: 'Agent 绑定的模型 ',
-    key: 'chat.message.errorAgentModelNotFound',
-    extract: (body) => ({ modelId: body.slice('Agent 绑定的模型 '.length).split(' 不存在')[0] }),
-  },
-];
-
-function parseErrorContent(content: string): ErrorContent | null {
-  try {
-    return JSON.parse(content) as ErrorContent;
-  } catch {
-    return null;
-  }
-}
-
-function parseErrorMessage(content: string): string {
-  const parsed = parseErrorContent(content);
-  const message = parsed?.message || content;
-  if (!message) return message;
-  if (message === '生成被用户取消。' || message === '生成被用户取消') {
-    return t('chat.message.errorCancelled');
-  }
-  const UNHANDLED_PREFIX = '发生未处理的异常: ';
-  if (message.startsWith(UNHANDLED_PREFIX)) {
-    return t('chat.message.errorUnhandled', {
-      detail: message.slice(UNHANDLED_PREFIX.length),
-    });
-  }
-  const typeMatch = message.match(ERROR_TYPE_PREFIX);
-  const body = typeMatch ? message.slice(typeMatch[0].length) : message;
-  const exactKey = ERROR_EXACT_MAP[body];
-  if (exactKey) return t(exactKey);
-  for (const rule of ERROR_PREFIX_MATCHES) {
-    if (body.startsWith(rule.prefix)) {
-      const params = rule.extract ? rule.extract(body) : undefined;
-      return params ? t(rule.key, params) : t(rule.key);
-    }
-  }
-  return message;
-}
-
-function parseErrorStackTrace(content: string): string {
-  const parsed = parseErrorContent(content);
-  return parsed?.stack_trace || '';
-}
 
 function toggleErrorDetail(errorId: string) {
   expandedErrorId.value = expandedErrorId.value === errorId ? null : errorId;

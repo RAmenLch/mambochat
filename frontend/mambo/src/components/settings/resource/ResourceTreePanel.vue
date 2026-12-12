@@ -1,7 +1,15 @@
 <!-- frontend/mambo/src/components/settings/resource/ResourceTreePanel.vue -->
 <template>
-  <el-aside width="300px" class="resource-tree-panel">
+  <el-aside :width="isCollapsed ? COLLAPSED_WIDTH : EXPANDED_WIDTH" class="resource-tree-panel">
+    <div v-show="isCollapsed" class="collapsed-rail">
+      <el-tooltip :content="t('resource.tree.expand')" placement="right">
+        <el-button text :icon="Expand" @click="toggleCollapse" />
+      </el-tooltip>
+      <span class="collapsed-title">{{ t('resource.tree.title') }}</span>
+    </div>
+
     <ExplorerTree
+      v-show="!isCollapsed"
       ref="treeRef"
       :data="data"
       :current-id="currentId"
@@ -9,10 +17,11 @@
       :loading-folder-ids="loadingFolders"
       folder-item-type="folder"
       persistence-key="mambo_resource_folder_expanded_state"
+      :enable-multi-select="true"
       :custom-allow-drop="checkDropPermission"
       @node-click="handleNodeClick"
-      @node-contextmenu="handleNodeContextMenu"
-      @root-contextmenu="openRootContextMenu"
+      @node-contextmenu="onNodeContextMenu"
+      @root-contextmenu="onRootContextMenu"
       @move="handleResourceMove"
       @node-expand="handleNodeExpand"
       @upload-success="handleUploadSuccess"
@@ -20,6 +29,9 @@
       <template #header>
         <div class="panel-header">
           <h4>{{ t('resource.tree.title') }}</h4>
+          <el-tooltip :content="t('resource.tree.collapse')" placement="bottom">
+            <el-button text circle size="small" :icon="Fold" @click="toggleCollapse" />
+          </el-tooltip>
         </div>
       </template>
 
@@ -67,33 +79,41 @@
     <span :style="contextMenuPosition" />
     <template #dropdown>
       <el-dropdown-menu>
-        <template v-if="!contextMenuItem || contextMenuItem.itemType === 'folder'">
-          <el-dropdown-item command="newResource">
-            <el-icon><DocumentAdd /></el-icon>{{ t('resource.tree.newResource') }}
-          </el-dropdown-item>
-          <el-dropdown-item command="newFolder">
-            <el-icon><FolderAdd /></el-icon>{{ t('resource.tree.newFolder') }}
-          </el-dropdown-item>
-          <el-dropdown-item command="newKB">
-            <el-icon><Collection /></el-icon>{{ t('resource.tree.newKB') }}
-          </el-dropdown-item>
-          <el-dropdown-item command="newSkill">
-            <el-icon><Reading /></el-icon>{{ t('resource.tree.newSkill') }}
+        <template v-if="selectedNodeCount > 1">
+          <el-dropdown-item command="batchDelete" class="delete-item">
+            <el-icon><Delete /></el-icon
+            >{{ t('resource.tree.batchDelete', { count: selectedNodeCount }) }}
           </el-dropdown-item>
         </template>
-        <template v-if="contextMenuItem">
-          <el-dropdown-item
-            command="rename"
-            :divided="!contextMenuItem || contextMenuItem.itemType === 'folder'"
-          >
-            <el-icon><EditPen /></el-icon>{{ t('resource.tree.rename') }}
-          </el-dropdown-item>
-          <el-dropdown-item command="delete" class="delete-item">
-            <el-icon><Delete /></el-icon>{{ t('resource.tree.delete') }}
-          </el-dropdown-item>
-          <el-dropdown-item v-if="contextMenuItem.itemType === 'folder'" command="exportZip">
-            <el-icon><Download /></el-icon>{{ t('resource.tree.exportZip') }}
-          </el-dropdown-item>
+        <template v-else>
+          <template v-if="!contextMenuItem || contextMenuItem.itemType === 'folder'">
+            <el-dropdown-item command="newResource">
+              <el-icon><DocumentAdd /></el-icon>{{ t('resource.tree.newResource') }}
+            </el-dropdown-item>
+            <el-dropdown-item command="newFolder">
+              <el-icon><FolderAdd /></el-icon>{{ t('resource.tree.newFolder') }}
+            </el-dropdown-item>
+            <el-dropdown-item command="newKB">
+              <el-icon><Collection /></el-icon>{{ t('resource.tree.newKB') }}
+            </el-dropdown-item>
+            <el-dropdown-item command="newSkill">
+              <el-icon><Reading /></el-icon>{{ t('resource.tree.newSkill') }}
+            </el-dropdown-item>
+          </template>
+          <template v-if="contextMenuItem">
+            <el-dropdown-item
+              command="rename"
+              :divided="!contextMenuItem || contextMenuItem.itemType === 'folder'"
+            >
+              <el-icon><EditPen /></el-icon>{{ t('resource.tree.rename') }}
+            </el-dropdown-item>
+            <el-dropdown-item command="delete" class="delete-item">
+              <el-icon><Delete /></el-icon>{{ t('resource.tree.delete') }}
+            </el-dropdown-item>
+            <el-dropdown-item v-if="contextMenuItem.itemType === 'folder'" command="exportZip">
+              <el-icon><Download /></el-icon>{{ t('resource.tree.exportZip') }}
+            </el-dropdown-item>
+          </template>
         </template>
       </el-dropdown-menu>
     </template>
@@ -132,7 +152,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, computed } from 'vue'
+import { onMounted, computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useI18n } from 'vue-i18n'
 import {
@@ -149,6 +169,8 @@ import {
   CircleCheckFilled,
   CircleCloseFilled,
   Download,
+  Fold,
+  Expand,
 } from '@element-plus/icons-vue'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import type { AllowDropType } from 'element-plus/es/components/tree/src/tree.type'
@@ -203,8 +225,27 @@ const emit = defineEmits<{
   (e: 'node-click', data: BaseTreeItem): void
   (e: 'item-created', data: Resource): void
   (e: 'item-deleted', id: string): void
+  (e: 'items-deleted', ids: string[]): void
   (e: 'move-success', item_ids: string[]): void
 }>()
+
+// 当前多选数量，用于在右键菜单中切换为批量操作
+const selectedNodeCount = ref(0)
+
+// --- Collapse State ---
+const TREE_COLLAPSED_KEY = 'mambo_resource_tree_collapsed'
+const EXPANDED_WIDTH = '300px'
+const COLLAPSED_WIDTH = '48px'
+
+const isCollapsed = ref(localStorage.getItem(TREE_COLLAPSED_KEY) === 'true')
+
+const toggleCollapse = () => {
+  isCollapsed.value = !isCollapsed.value
+}
+
+watch(isCollapsed, (collapsed) => {
+  localStorage.setItem(TREE_COLLAPSED_KEY, String(collapsed))
+})
 
 // --- Store ---
 const resourceStore = useResourceStore()
@@ -374,9 +415,56 @@ const {
   },
 })
 
+// --- Multi Select Context Menu ---
+
+const onNodeContextMenu = (event: MouseEvent, data: BaseTreeItem, node?: any) => {
+  selectedNodeCount.value = treeRef.value?.selectedIds?.size ?? 0
+  handleNodeContextMenu(event, data, node)
+}
+
+const onRootContextMenu = (event: MouseEvent) => {
+  // 空白处右键时清除多选，确保弹回常规菜单
+  treeRef.value?.clearSelection()
+  selectedNodeCount.value = 0
+  openRootContextMenu(event)
+}
+
+const handleBatchDelete = async () => {
+  const ids = Array.from(treeRef.value?.selectedIds ?? [])
+  if (ids.length === 0) return
+
+  try {
+    await ElMessageBox.confirm(
+      t('resource.tree.batchDeleteConfirm', { count: ids.length }),
+      t('common.dialog.warning'),
+      {
+        confirmButtonText: t('common.action.confirmDelete'),
+        cancelButtonText: t('common.action.cancel'),
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+
+  try {
+    await resourceStore.deleteResourceItems(ids)
+    treeRef.value?.clearSelection()
+    selectedNodeCount.value = 0
+    emit('items-deleted', ids)
+    ElMessage.success(t('common.msg.deleteSuccess'))
+  } catch {
+    /* 失败提示与数据回滚由 store 统一处理 */
+  }
+}
+
 // --- Custom Context Menu Command ---
 
 const handleMenuCommand = async (command: string) => {
+  if (command === 'batchDelete') {
+    await handleBatchDelete()
+    return
+  }
   if (command === 'exportZip' && contextMenuItem.value) {
     const target = contextMenuItem.value
     try {
@@ -534,10 +622,16 @@ function handleNodeClick(data: BaseTreeItem) {
   flex-direction: column;
   border-right: 1px solid var(--el-border-color);
   background-color: var(--color-background-soft);
+  overflow: hidden;
+  transition: width 0.25s cubic-bezier(0.25, 0.8, 0.5, 1);
 }
 
 .panel-header {
-  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--el-border-color-lighter);
   cursor: default;
@@ -546,6 +640,29 @@ function handleNodeClick(data: BaseTreeItem) {
 .panel-header h4 {
   margin: 0;
   font-size: 16px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.collapsed-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.collapsed-title {
+  writing-mode: vertical-rl;
+  font-size: 13px;
+  letter-spacing: 4px;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+  user-select: none;
 }
 
 .delete-item {

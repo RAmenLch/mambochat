@@ -32,9 +32,30 @@ export interface SubMessageConfig {
   task_group_id?: string | null
   pending_file_path?: string | null
   pending_file_timeout?: number | null
+  /** 待生成文件的失败原因：timeout / task_failed / no_backend / download_failed / not_produced */
+  pending_failed_reason?: string | null
   show_tool_mode?: string | null
+  /** show / image_generate_show 产出该文件时它在工作区中的路径（展示区显示，便于辨识） */
+  show_file_path?: string | null
   /** get_goal MCP_TOOL 轮次边界标志（GoalLoopMiddleware 注入），前端据此渲染轮次分隔线 */
   is_goal_loop_round?: boolean | null
+  /**
+   * 尾部工具汇总标志：该子消息承载"一轮末尾工具调用"的结果，
+   * 不参与正文 / 时间线渲染，仅在助手消息底部以折叠面板展示
+   */
+  is_tail_tool?: boolean | null
+  /** 本次生成 run 的标识：LLM 调用=该工具 tool_call_id，平台重跑=新生成的 uuid */
+  image_run_id?: string | null
+  /** 所属"插槽"标识（同一位置的第 1/2/3 次生成共享）；为空表示自成一插槽 */
+  image_slot_id?: string | null
+  /** 本次生成下发的参数快照 */
+  image_run_args?: Record<string, any> | null
+  /** 这张图实际使用的随机种子（随机种子存档；与图片一一对应，不依赖顺序） */
+  pending_image_seed?: number | null
+  /** 用户当前置顶的 run（只写在插槽内最早的一条 File 子消息上） */
+  image_pinned_run_id?: string | null
+  /** 是否为"图片重跑生成记录"子消息（McpTool 类型，不参与上下文，只在图片区域展示） */
+  is_image_run_record?: boolean | null
 }
 
 export interface SubMessage {
@@ -61,6 +82,59 @@ export interface SubMessageUpdate {
   content?: string
   config?: SubMessageConfig
   status?: MessageStatus
+}
+
+/** 图片重跑请求：留空的字段沿用该插槽上一次生成的取值 */
+export interface ImageRunRerunRequest {
+  prompt?: string
+  negative_prompt?: string | null
+  resolution?: string
+  count?: number
+  mode?: string
+  extra?: Record<string, any>
+  path?: string
+  timeout?: number
+  reference_images?: string[]
+  /** 种子：数字或数字数组，-1 随机；生成张数以 count 为准 */
+  seeds?: number | number[]
+}
+
+/** 图片重跑结果：record 为本次生成记录，files 为本次产出的图片子消息
+ *  status='pending' 表示已提交、落盘由平台后台轮询器完成（files 为待生成子消息） */
+export interface ImageRunRerunResponse {
+  run_id: string
+  slot_id: string
+  status: 'pending' | 'completed' | 'failed'
+  record: SubMessage
+  files: SubMessage[]
+  error: string | null
+}
+
+/** 手动获取待生成文件的结果 */
+export interface PendingFileFetchResponse {
+  /** completed=已入库；running=任务仍在生成；failed=任务失败或下载失败 */
+  status: 'completed' | 'running' | 'failed'
+  file_id?: string | null
+  file_info?: FileResponse | null
+  error?: string | null
+}
+
+/** 批量获取待生成文件：单条结果 */
+export interface PendingFileFetchItem {
+  sub_message_id: string
+  /** completed=已入库；running=任务仍在生成；failed=任务失败或下载失败 */
+  status: 'completed' | 'running' | 'failed'
+  file_id?: string | null
+  file_info?: FileResponse | null
+  error?: string | null
+}
+
+/** 批量获取待生成文件：整体结果（items 与入参顺序一致） */
+export interface PendingFileFetchBatchResponse {
+  items: PendingFileFetchItem[]
+  completed: number
+  running: number
+  failed: number
 }
 
 // --- Message Types ---
@@ -118,6 +192,10 @@ export interface Chat {
   web_search_mode?: 'direct_read' | 'search_and_read' | 'disable' | null
   chatMode?: ChatMode
   agentId?: string | null
+  /** 群组父节点为 'group'；普通节点为 null。itemType 必须为 'folder' 时才有意义 */
+  folderType?: 'group' | null
+  /** 群成员的邮箱地址/别名；非成员为空 */
+  memberAlias?: string | null
 }
 
 export type ChatNode = Chat & { children?: ChatNode[] }
@@ -134,6 +212,8 @@ export interface ChatCreate {
   web_search_mode?: 'direct_read' | 'search_and_read' | 'disable' | null
   chatMode?: ChatMode
   agentId?: string | null
+  folderType?: 'group' | null
+  memberAlias?: string | null
 }
 
 export interface ChatUpdate {
@@ -212,6 +292,29 @@ export interface MultimodalMedia {
   url?: string | null
 }
 
+export interface WebSearchDisplayItem {
+  title: string
+  url: string
+  /** 100~200 字符短摘要，专供列表展示 */
+  snippet: string
+  site_name?: string | null
+  site_icon?: string | null
+  /** RFC3339（UTC），前端格式化为 YYYY-MM-DD */
+  date?: string | null
+  rerank_score?: number | null
+  /** 权威度 0~4，-1 表示未知 */
+  authority?: number | null
+}
+
+/** 后端下发的搜索结果展示快照（仅前端展示，不进入 LLM 上下文） */
+export interface WebSearchDisplay {
+  kind: 'web_search'
+  provider?: string
+  query?: string
+  count?: number
+  items?: WebSearchDisplayItem[]
+}
+
 export interface McpToolContent {
   tool_call_id: string
   name: string
@@ -221,6 +324,8 @@ export interface McpToolContent {
   input_schema?: Record<string, SchemaProperty>
   /** 多模态工具结果（例如 read 读取图片/音频/视频/文档），用于气泡与弹窗渲染媒体 */
   media?: MultimodalMedia[] | null
+  /** 搜索结果展示快照；老消息可能缺失，前端回退解析 result */
+  display?: WebSearchDisplay | null
 }
 
 export interface ReviewToolContent {
@@ -295,6 +400,10 @@ export interface TaskSubStepContent {
   description?: string | null
   /** 子代理内部工具调用的 tool_call_id，用于绑定 AI 审核 / 中断审核事件 */
   sub_tool_call_id?: string | null
+  /** tool_result 步骤是否为错误结果（后端 ToolMessage.status == 'error'） */
+  is_error?: boolean | null
+  /** 多模态工具结果引用（read 读取图片/音视频/文档时由后端填充，url 由组装层补齐） */
+  media?: MultimodalMedia[] | null
 }
 
 // --- Search Types (Chat) ---
@@ -337,4 +446,22 @@ export interface ZipHistoryUpdateNotificationPayload {
   chat_id: string
   message_id: string
   sub_message: SubMessage
+}
+
+// --- Chat Status Types ---
+
+/** 会话列表徽标状态 */
+export interface ChatStatusFlags {
+  generating: boolean
+  pendingReview: boolean
+  unread: boolean
+}
+
+export interface ChatStatusNotificationPayload extends Partial<ChatStatusFlags> {
+  chat_id: string
+  status: 'generating' | 'review' | 'unread' | 'idle'
+}
+
+export interface ChatStatusResponse {
+  statuses: Record<string, ChatStatusFlags>
 }

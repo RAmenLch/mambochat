@@ -53,6 +53,7 @@ class FileManagementType(str, Enum):
     KB_DOCUMENT = "kb_document"      # 旧版知识库文件（保留用于兼容）
     RESOURCE = "resource"            # 通用资源文件，统一管理所有上传到资源中心的文件
     AGENT_AVATAR = "agent_avatar"
+    GROUP_MAIL_ATTACHMENT = "group_mail_attachment"  # 群组邮件附件，被 GroupMail.attachments 引用
 
 class MoveAction(str, Enum):
     """定义节点移动的操作类型"""
@@ -62,17 +63,25 @@ class MoveAction(str, Enum):
 
 
 class ProviderWorkerType(str, Enum):
-    """定义服务商使用的 Worker 类型"""
+    """定义服务商使用的 Worker 类型
+
+    前四个用于对话生成；`openai_images` / `openrouter_images` 是**生图执行器**，
+    仅供 ``model_type='image'`` 的模型使用（服务商级执行器 + 端点 + 鉴权）。
+    """
     OPENAI = "openai"
     GOOGLE = "google"
     DEEPSEEK = "deepseek"
     ANTHROPIC = "anthropic"
+    # --- 生图执行器 ---
+    OPENAI_IMAGES = "openai_images"
+    OPENROUTER_IMAGES = "openrouter_images"
 
 
 class ModelType(str, Enum):
     """定义 AI 模型的类型"""
     CHAT = "chat"
     EMBEDDING = "embedding"
+    IMAGE = "image"
 
 
 # --- Resource Enums ---
@@ -157,3 +166,67 @@ class ErrorCode(str, Enum):
     前端 i18n key 映射规则: backendError.<error_code_lowercase>
     """
     SKILL_CREATE_RESTRICTION = "SKILL_CREATE_RESTRICTION"
+
+
+# --- 群组会话（Group Chat）专用枚举 ---
+
+class FolderType(str, Enum):
+    """Chat.itemType 为 folder 时的细分类型"""
+    GROUP = "group"  # 群组父节点
+
+
+class GroupStatus(str, Enum):
+    """群组调度状态"""
+    READY = "ready"        # 可调度
+    PAUSED = "paused"      # 已暂停（具体原因见 pauseReason）
+    DELETING = "deleting"  # 正在删除
+
+
+class GroupPauseReason(str, Enum):
+    """群组暂停原因"""
+    MANUAL = "manual"
+    REVIEW = "review"              # 等待 MCP 工具审核
+    MAIL_REVIEW = "mail_review"    # 等待用户审核本轮的待投递邮件
+    ASK_USER = "ask_user"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    RESTART = "restart"
+    ROUND_LIMIT = "round_limit"
+
+
+class GroupTaskKind(str, Enum):
+    """群组任务类型"""
+    USER_MESSAGE = "user_message"
+    MAIL_NOTICE = "mail_notice"
+    REGENERATE = "regenerate"
+    EDIT_REGENERATE = "edit_regenerate"
+
+
+class GroupTaskState(str, Enum):
+    """群组任务状态（区分业务成功与消息展示状态）"""
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAITING_REVIEW = "waiting_review"
+    WAITING_USER = "waiting_user"
+    READY_TO_COMMIT = "ready_to_commit"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    SKIPPED = "skipped"
+
+
+class GroupMailState(str, Enum):
+    """群组邮件状态"""
+    STAGED = "staged"          # 本轮暂存（auto 模式：待投递）
+    REVIEWING = "reviewing"    # 审核模式：等待用户审核
+    DEFERRED = "deferred"      # 审核模式：已同意，但同批存在拒绝，留待发信人下一轮成功提交时一并投递
+    SENT = "sent"              # 已投递
+    REJECTED = "rejected"      # 用户拒绝（拒绝原因见 rejectReason）
+    DISCARDED = "discarded"    # 放弃该轮时丢弃
+
+
+class GroupMailMode(str, Enum):
+    """群组邮件投递模式"""
+    AUTO = "auto"      # 生成完毕自动投递（默认）
+    REVIEW = "review"  # 生成完毕后等待用户逐封审核

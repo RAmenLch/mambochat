@@ -25,6 +25,32 @@ class MultimodalMedia(BaseModel):
     url: Optional[str] = None  # 由消息组装层填充，供前端展示媒体
 
 
+class WebSearchDisplayItem(BaseModel):
+    """单条搜索结果的展示信息（仅供前端渲染，不含正文/长摘要）。"""
+    title: str = ""
+    url: str = ""
+    snippet: str = ""
+    site_name: Optional[str] = None
+    site_icon: Optional[str] = None
+    date: Optional[str] = None
+    rerank_score: Optional[float] = None
+    authority: Optional[int] = None
+
+
+class WebSearchDisplay(BaseModel):
+    """
+    搜索工具的完整结果快照，仅供前端展示。
+
+    该字段不参与 ``to_openai_tool_result_message``，因此不会进入 LLM 上下文；
+    它只随子消息 content 落库，用于前端渲染搜索结果卡片（站点图标、权威度、评分等）。
+    """
+    kind: Literal["web_search"] = "web_search"
+    provider: str = "deepseek"
+    query: str = ""
+    count: int = 0
+    items: List[WebSearchDisplayItem] = Field(default_factory=list)
+
+
 class McpToolContent(BaseModel):
     """
     专门用于处理 SubMessageType.MCP_TOOL 的 content 字段结构。
@@ -41,6 +67,9 @@ class McpToolContent(BaseModel):
     run_uuid: Optional[str] = None
     # 多模态结果引用（read 等内置工具读取图片/音视频/文档时填充）
     media: Optional[List[MultimodalMedia]] = None
+    # 【仅前端展示】搜索结果完整快照（snippet / site_icon / authority 等）。
+    # 不参与 to_openai_tool_result_message，永远不会进入 LLM 上下文
+    display: Optional[WebSearchDisplay] = None
 
     @property
     def is_executed(self) -> bool:
@@ -115,10 +144,25 @@ class SubMessageConfig(BaseModel):
     task_group_id: Optional[str] = Field(None, description="【仅用于TaskSubStep类型】子代理任务分组键（= 主代理 task tool_call_id）")
     pending_file_path: Optional[str] = Field(None, description="【仅用于File类型】标记该分区文件尚待生成，非空时前端应连接 SSE 等待")
     pending_file_timeout: Optional[int] = Field(None, description="【仅用于File类型】最大等待秒数")
+    pending_file_deadline: Optional[float] = Field(None, description="【仅用于File类型】绝对截止时间（epoch 秒）；落库后后台轮询器重启不会重置超时")
+    pending_image_task_id: Optional[str] = Field(None, description="【仅用于File类型】待下载的生图任务 ID；非空时平台后台轮询器会先驱动一次下载，再判定文件是否就绪")
+    pending_image_prefix: Optional[str] = Field(None, description="【仅用于File类型】生图确定性命名的文件名前缀，用于后台还原落盘路径")
+    pending_image_count: Optional[int] = Field(None, description="【仅用于File类型】本次生图总数，用于还原多图下标后缀")
+    pending_image_generator: Optional[str] = Field(None, description="【仅用于File类型】产出该图的生图配置名称；多配置时后台轮询器据此用同一个配置下载")
+    pending_image_seed: Optional[int] = Field(None, description="【仅用于File类型】这张图实际使用的随机种子；随机种子存档用，落库后保留")
+    pending_image_downloaded: Optional[bool] = Field(None, description="【仅用于File类型】图片是否已下载落盘；用于避免轮询器重启后重复下载与重复入库")
+    pending_failed_reason: Optional[str] = Field(None, description="【仅用于File类型】待生成文件失败原因：timeout / task_failed / no_backend / download_failed；非空时前端展示失败卡片并允许手动获取文件")
     show_tool_mode: Optional[str] = Field(None, description="【仅用于File类型】show 工具的 mode 参数透传：Normal / Mini_Avatar / Gal_Avatar / Group")
+    show_file_path: Optional[str] = Field(None, description="【仅用于File类型】show / image_generate_show 产出该文件时它在工作区中的路径；前端在展示区显示以便辨识")
     file_copy_status: Optional[str] = Field(None, description="【仅用于File类型】用户文件副本写入 workspace 的状态：ok / failed；None=未处理（非 Mambo Agent 会话或历史消息）")
     file_copy_error: Optional[str] = Field(None, description="【仅用于File类型】副本写入失败原因（file_copy_status=failed 时）")
     is_goal_loop_round: Optional[bool] = Field(None, description="【仅用于MCP_TOOL类型·get_goal】是否为 GoalLoopMiddleware 注入的轮次边界 get_goal（tool_call_id 以 goal-loop- 前缀标识）；前端据此渲染轮次分隔线，轮数从 result 文本解析")
+    is_tail_tool: Optional[bool] = Field(None, description="是否为尾部工具调用中间件(TailToolMiddleware)产出的子消息；不参与上下文（context_participation_length=0），前端在底部可折叠小窗口中以不同颜色渲染，不进入正文")
+    image_run_id: Optional[str] = Field(None, description="【仅用于File类型与生图记录子消息】本次生成 run 的标识：LLM 调用取该工具的 tool_call_id，平台重跑取新生成的 uuid")
+    image_slot_id: Optional[str] = Field(None, description="【仅用于File类型】所属“插槽”标识（同一位置的第 1/2/3 次生成共享）；为空表示自成一插槽")
+    image_run_args: Optional[Dict[str, Any]] = Field(None, description="【仅用于File类型与生图记录子消息】本次生成下发的参数快照（prompt/resolution/count/extra/mode/生图配置名）")
+    image_pinned_run_id: Optional[str] = Field(None, description="【仅用于File类型】用户当前置顶的 run；只写在插槽内最早的一条 File 子消息上")
+    is_image_run_record: Optional[bool] = Field(None, description="【仅用于McpTool类型】是否为“图片重跑生成记录”子消息：不参与上下文，前端只在图片区域内按参数详情展示，不进入正文工具气泡")
 
 
 class SubMessageBase(BaseModel):
@@ -387,6 +431,10 @@ class TaskSubStepContent(BaseModel):
     step_order: int = Field(0, description="同组内的序号，前端排序用")
     description: Optional[str] = Field(None, description="task 描述（仅首条 step 携带）")
     sub_tool_call_id: Optional[str] = Field(None, description="子代理内部工具调用的 tool_call_id，用于绑定 AI 审核/中断审核事件")
+    is_error: bool = Field(False, description="tool_result 步骤是否为错误结果（ToolMessage.status == 'error'）")
+    media: Optional[List[MultimodalMedia]] = Field(
+        None, description="多模态工具结果引用（tool_result 时，如 read 读取图片/音视频/文档），供前端气泡与弹窗渲染媒体"
+    )
 
     def to_json_string(self) -> str:
         """序列化为存储在 DB content 字段的 JSON 字符串"""

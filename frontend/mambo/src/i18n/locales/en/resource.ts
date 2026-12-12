@@ -14,6 +14,11 @@ export default {
     exportZip: 'Export as ZIP',
     exportZipSuccess: 'Export succeeded',
     exportZipFailed: 'Export failed',
+    collapse: 'Collapse resource list',
+    expand: 'Expand resource list',
+    batchDelete: 'Delete {count} selected items',
+    batchDeleteConfirm:
+      'Delete the {count} selected items? Folders will be removed together with all their contents. This cannot be undone.',
   },
   explorer: {
     uploadingCount: 'Uploading {count} files...',
@@ -49,6 +54,8 @@ export default {
   },
   meta: {
     title: 'Basic Info',
+    collapse: 'Collapse info panel',
+    expand: 'Expand info panel',
     name: 'Name',
     description: 'Description',
     namePlaceholder: 'Resource name',
@@ -82,6 +89,12 @@ export default {
     cannotDeleteActive: 'Cannot delete the active version',
     cannotDeleteLast: 'Cannot delete the last version',
     deleteSuccess: 'Version deleted',
+    selected: 'Selected {count}',
+    deleteSelected: 'Delete Selected ({count})',
+    moveUp: 'Move up',
+    moveDown: 'Move down',
+    confirmDeleteBatch: 'Are you sure you want to delete the selected {count} versions? This action cannot be undone.',
+    deleteBatchSuccess: 'Deleted {count} versions',
   },
   dialog: {
     saveAsNewTitle: 'Save as New Version',
@@ -107,10 +120,14 @@ export default {
     searchPlaceholder: 'Search name, description or content...',
     regexTooltip: 'Enable Regex Search',
     multiSelect: 'Multi-select',
+    recent: 'Recent',
+    recentClear: 'Clear',
     kbModeTip:
       'Find KB chunks via semantic vector search. Selected content will be injected into input.',
     previewHeader: 'Preview: {name}',
     noDesc: 'No description',
+    noMatch: 'No matching results',
+    selectedCount: '{count} selected',
     kbMountTip: 'KB Mount Instructions',
     kbMountContent:
       'Click "Provide to AI" below to mount this KB. AI will be able to retrieve content based on your questions.',
@@ -119,6 +136,7 @@ export default {
     multiPreview: 'Selected {count} items (Merged Preview)',
     kbContainer: 'KB Container (No content preview)',
     noFile: 'No file content',
+    loadingContent: 'Loading file content...',
   },
   action: {
     mountKbSearch: 'Provide to AI',
@@ -129,6 +147,7 @@ export default {
   msg: {
     typeMismatch: 'Only resources of type {type} can be selected',
     searchFailed: 'Search failed, please try again later',
+    recentMissing: 'This resource no longer exists and was removed from recent',
   },
   deletedTooltip: 'This resource has been deleted. Click X to remove',
   deletedNameWithId: '[Deleted] {id}',

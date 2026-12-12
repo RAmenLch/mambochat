@@ -20,9 +20,21 @@
       <el-image
         v-if="subMessage.file_info.mime_type.startsWith('image/')"
         :src="subMessage.file_info.url"
+        :preview-src-list="effectivePreviewSrcList"
+        :initial-index="previewIndex"
+        :preview-teleported="true"
+        :z-index="9999"
         fit="contain"
         class="file-image-thumbnail"
-      />
+        hide-on-click-modal
+      >
+        <template #error>
+          <div class="file-placeholder">
+            <el-icon><Picture /></el-icon>
+            <span>{{ t('chat.attachment.imageLoadFailed') }}</span>
+          </div>
+        </template>
+      </el-image>
       <audio
         v-else-if="subMessage.file_info.mime_type.startsWith('audio/')"
         :src="subMessage.file_info.url"
@@ -75,7 +87,7 @@
           <span>{{ t('common.status.loading') }}</span>
         </div>
         <div v-else-if="fileContentError" class="file-content-error">
-          <span>{{ t('chat.attachment.fileLoadFailed') }}</span>
+          <span>{{ t('chat.message.fileLoadFailed') }}</span>
         </div>
 
         <div v-else-if="isMarkdownFile" class="message-content file-message-content" :class="{ collapsed: isFileContentCollapsed }">
@@ -127,6 +139,10 @@
           <el-icon><Download /></el-icon>
         </a>
       </div>
+
+      <div v-if="showFilePath" class="file-source-path" :title="showFilePath">
+        {{ showFilePath }}
+      </div>
     </div>
 
     <div v-else-if="isPendingFile && showToolMode !== 'Mini_Avatar' && showToolMode !== 'Gal_Avatar'" class="file-pending-container">
@@ -137,7 +153,32 @@
         <div class="file-pending-info">
           <div class="file-pending-name">{{ pendingFileName }}</div>
           <div class="file-pending-status">{{ pendingStatusText }}</div>
+          <div v-if="showFilePath" class="file-source-path" :title="showFilePath">
+            {{ showFilePath }}
+          </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 待生成文件失败（超时 / 任务失败）：展示原因并允许手动获取文件 -->
+    <div
+      v-else-if="isPendingFailed && showToolMode !== 'Mini_Avatar' && showToolMode !== 'Gal_Avatar'"
+      class="file-pending-container"
+    >
+      <div class="file-pending-card is-failed">
+        <div class="file-pending-icon">
+          <el-icon :size="22" color="var(--el-color-danger)"><Warning /></el-icon>
+        </div>
+        <div class="file-pending-info">
+          <div class="file-pending-name">{{ pendingFileName }}</div>
+          <div class="file-pending-status">{{ pendingFailedText }}</div>
+          <div v-if="showFilePath" class="file-source-path" :title="showFilePath">
+            {{ showFilePath }}
+          </div>
+        </div>
+        <el-button size="small" :loading="fetchingFile" @click="handleFetchFile">
+          {{ fetchingFile ? t('chat.attachment.loadingFile') : t('chat.attachment.loadFile') }}
+        </el-button>
       </div>
     </div>
 
@@ -172,8 +213,9 @@
           <div class="mcp-tool-summary">
             <div class="mcp-tool-status-icon">
               <el-icon v-if="subMessage.type === 'ReviewTool' && !isReviewDecided" color="var(--el-color-warning)"><Warning /></el-icon>
-              <el-icon v-else-if="isGenerating" class="is-loading"><Loading /></el-icon>
-              <el-icon v-else-if="mcpToolContent && mcpToolContent.is_error" color="var(--el-color-error)"><CircleClose /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'generating'" class="is-loading"><Loading /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'error'" color="var(--el-color-error)"><CircleClose /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'interrupted'" color="var(--el-color-warning)"><Warning /></el-icon>
               <el-icon v-else color="var(--el-color-success)"><CircleCheck /></el-icon>
             </div>
             <span :class="{'text-warning': subMessage.type === 'ReviewTool' && !isReviewDecided}">{{ toolSummaryText }}</span>
@@ -181,6 +223,7 @@
             <div
               v-if="!isGenerating && mcpToolContent?.result && !mcpToolContent.is_error && subMessage.type === 'McpTool'"
               class="mcp-tool-result"
+              :class="{ 'is-structured': !!mobileWebSearchParsed }"
             >
               <template v-if="mcpToolContent.media?.length">
                 <div
@@ -196,7 +239,13 @@
                   </a>
                 </div>
               </template>
+              <template v-else-if="mobileWebSearchParsed">
+                <WebSearchResultList :parsed="mobileWebSearchParsed" :raw-result="mcpToolContent.result" />
+              </template>
               <template v-else>{{ mcpToolContent.result }}</template>
+          </div>
+          <div v-if="isToolInterrupted" class="mcp-tool-interrupted-message">
+            {{ t('chat.message.mcp.interrupted') }}
           </div>
         </div>
 
@@ -229,6 +278,16 @@
           </template>
         </template>
       </div>
+
+      <!-- 折叠态展开入口：移动端无悬浮操作栏，需常驻可点的展开按钮 -->
+      <div
+        v-if="isCollapsed && !isToolType && !isGenerating"
+        class="collapsed-toggle-bar"
+        @click.stop="toggleCollapse"
+      >
+        <span>{{ t('chat.message.expand') }}</span>
+        <el-icon :size="12"><ArrowDownBold /></el-icon>
+      </div>
     </template>
   </div>
 </template>
@@ -236,13 +295,15 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { SubMessage, Message, McpToolContent, ReviewToolContent, MultimodalMedia, FileResponse } from '@/api/types'
+import type { SubMessage, Message, McpToolContent, ReviewToolContent, MultimodalMedia, FileResponse, SubMessageConfig } from '@/api/types'
 import { useChatInteractionStore } from '@/stores/chatInteractionStore'
 import { useChatSessionStore } from '@/stores/chatSessionStore'
 import { usePendingFileStore } from '@/stores/pendingFileStore'
 import { getFileContent } from '@/api/fileService'
+import { fetchPendingFile } from '@/api/chatService'
 import { resolveFileUrl } from '@/services/electronUrl'
 import { unpackMcpToolCall } from '@/utils/mcpToolUnpack'
+import { parseWebSearchResult } from '@/utils/webSearchResult'
 import { ElMessage } from 'element-plus'
 import {
   Edit,
@@ -257,11 +318,14 @@ import {
   Document,
   Warning,
   Sort,
+  Picture,
 } from '@element-plus/icons-vue'
 import CodeBlock from '@/components/chat/CodeBlock.vue'
+import WebSearchResultList from '@/components/chat/WebSearchResultList.vue'
 import { copyToClipboard } from '@/utils/clipboard'
 import { parseMarkdown, type ParsedBlock } from '@/utils/markdownParser'
 import { getIconForMimeType } from '@/utils/fileIcons'
+import { getToolVisualState } from '@/utils/toolVisualState'
 
 const { t } = useI18n()
 
@@ -302,6 +366,9 @@ const sessionStore = useChatSessionStore()
 const pendingFileStore = usePendingFileStore()
 const isCollapsed = ref(props.subMessage.config.is_collapsed || false)
 const isGenerating = computed(() => props.subMessage.status === 'generating')
+/** 工具气泡统一视觉状态（生成中 / 错误 / 已中断 / 成功） */
+const toolVisualState = computed(() => getToolVisualState(props.subMessage))
+const isToolInterrupted = computed(() => toolVisualState.value === 'interrupted')
 const rootRef = ref<HTMLElement | null>(null)
 const pendingFailed = ref(false)
 
@@ -334,6 +401,12 @@ const mcpToolContent = computed((): McpToolContent | null => {
     return toolContent.value as McpToolContent
   }
   return null
+})
+
+/** 搜索结果的结构化展示数据；非搜索工具或无法结构化时返回 null，走原始文本渲染 */
+const mobileWebSearchParsed = computed(() => {
+  if (!mcpToolContent.value || mcpToolContent.value.is_error) return null
+  return parseWebSearchResult(mcpToolContent.value)
 })
 
 /** 多模态媒体展示 url（后端已在 media.url 填充下载路径） */
@@ -387,6 +460,15 @@ const isPendingFile = computed(() =>
   !!props.subMessage.config.pending_file_path
 )
 
+/** 待生成文件失败（超时 / 任务失败）：展示失败卡片并允许手动获取 */
+const isPendingFailed = computed(() =>
+  props.subMessage.type === 'File' &&
+  props.subMessage.status === 'failed' &&
+  !!props.subMessage.config.pending_file_path
+)
+
+const fetchingFile = ref(false)
+
 const isEditableFile = computed(() =>
   props.subMessage.type === 'File' &&
   !!props.subMessage.file_info?.editable
@@ -405,6 +487,11 @@ const isMarkdownFile = computed(() => {
 
 const showToolMode = computed(() =>
   props.subMessage.config.show_tool_mode || 'Normal'
+)
+
+/** show / image_generate_show 产出的文件在工作区中的路径；待生成阶段回退到 pending_file_path */
+const showFilePath = computed(() =>
+  props.subMessage.config.show_file_path || props.subMessage.config.pending_file_path || ''
 )
 
 function getLanguageFromFilename(filename: string): string {
@@ -436,7 +523,7 @@ const fileContentBlocks = computed(() => {
 })
 
 const pendingFileName = computed(() => {
-  if (!isPendingFile.value) return ''
+  if (!isPendingFile.value && !isPendingFailed.value) return ''
   const path = props.subMessage.config.pending_file_path || ''
   return path.split('/').pop() || path
 })
@@ -445,6 +532,43 @@ const pendingStatusText = computed(() => {
   if (pendingFailed.value) return t('chat.attachment.fileTimeout')
   return t('chat.attachment.waitingForFile')
 })
+
+/** 失败卡片文案：区分「超时」与「生成失败」 */
+const pendingFailedText = computed(() => {
+  const reason = props.subMessage.config.pending_failed_reason
+  if (reason === 'task_failed') return t('chat.attachment.generationFailed')
+  return t('chat.attachment.fileTimeout')
+})
+
+/** 手动获取文件：查任务 → 下载 → 入库；成功后把子消息就地更新为完成态 */
+async function handleFetchFile() {
+  if (fetchingFile.value) return
+  fetchingFile.value = true
+  try {
+    const res = await fetchPendingFile(props.subMessage.id)
+    if (res.status === 'completed') {
+      const config = { ...(props.subMessage.config ?? {}) } as Record<string, any>
+      delete config.pending_file_path
+      delete config.pending_file_timeout
+      delete config.pending_failed_reason
+      sessionStore._addOrUpdateSubMessage(props.parentMessage.id, {
+        ...props.subMessage,
+        content: res.file_id || '',
+        status: 'completed',
+        file_info: (res.file_info ?? undefined) as SubMessage['file_info'],
+        config: config as SubMessageConfig,
+      } as SubMessage)
+    } else if (res.status === 'running') {
+      ElMessage.info(t('chat.attachment.stillGenerating'))
+    } else {
+      ElMessage.error(res.error || t('chat.attachment.generationFailed'))
+    }
+  } catch (error: any) {
+    ElMessage.error(error?.message || t('chat.attachment.generationFailed'))
+  } finally {
+    fetchingFile.value = false
+  }
+}
 
 const contentBlocks = computed(() => {
   if (props.subMessage.type !== 'File' && !isToolType.value) {
@@ -605,6 +729,38 @@ onBeforeUnmount(() => {
 
 .file-display-container {
   width: 100%;
+}
+
+/* show / image_generate_show 产出的文件路径：单行省略，悬停看全文 */
+.file-source-path {
+  margin-top: 6px;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+
+.file-placeholder {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+
+.file-placeholder .el-icon {
+  font-size: 28px;
+  margin-bottom: 8px;
 }
 
 .file-audio-player {
@@ -786,6 +942,10 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.25);
   border-color: rgba(255, 255, 255, 0.45);
 }
+.file-pending-card.is-failed {
+  max-width: 320px;
+  border-color: var(--el-color-danger-light-5);
+}
 .file-pending-icon {
   flex-shrink: 0;
   opacity: 0.7;
@@ -858,8 +1018,55 @@ onBeforeUnmount(() => {
   color: rgba(255, 255, 255, 0.95);
 }
 
+/* 折叠态：文本保留可读摘要（与桌面一致的限高+渐变），工具内容直接隐藏 */
 .message-content.collapsed {
+  position: relative;
+  max-height: 5em;
+  overflow: hidden;
+}
+
+.message-content.collapsed::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5em;
+  background: linear-gradient(to bottom, transparent, var(--el-bg-color));
+  pointer-events: none;
+}
+
+.is-user .message-content.collapsed::after {
+  background: linear-gradient(to bottom, transparent, var(--el-color-primary));
+}
+
+.message-content.collapsed.mcp-tool-content {
+  max-height: none;
   display: none;
+}
+
+/* 可编辑文件内容沿用「整体隐藏 + 头部图标展开」的既有行为 */
+.message-content.file-message-content.collapsed {
+  max-height: none;
+  display: none;
+}
+
+.message-content.file-message-content.collapsed::after {
+  content: none;
+}
+
+.collapsed-toggle-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--el-color-primary);
+  background-color: var(--color-background-soft);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  user-select: none;
 }
 
 .content-block :deep(img) {
@@ -917,6 +1124,12 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
 }
 
+.mcp-tool-interrupted-message {
+  color: var(--el-color-warning);
+  font-size: 12px;
+  margin-top: 4px;
+}
+
 .mcp-tool-result {
   background: var(--el-fill-color-light);
   padding: 6px 10px;
@@ -924,6 +1137,13 @@ onBeforeUnmount(() => {
   font-size: 12px;
   max-height: 120px;
   overflow-y: auto;
+}
+/* 结构化渲染（搜索结果卡片）自带容器样式，去掉纯文本容器限制 */
+.mcp-tool-result.is-structured {
+  background: transparent;
+  padding: 0;
+  max-height: none;
+  overflow-y: visible;
 }
 .mcp-tool-media {
   margin-top: 6px;

@@ -13,7 +13,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
 import * as crypto from 'crypto'
-import { exec as execCb, execFile as execFileCb } from 'child_process'
+import { execFile as execFileCb, spawn, type ChildProcess } from 'child_process'
 import { promisify, TextDecoder } from 'util'
 import http from 'http'
 import https from 'https'
@@ -23,7 +23,6 @@ import log from './log'
 import fg from 'fast-glob'
 
 const execFileAsync = promisify(execFileCb)
-const execAsync = promisify(execCb)
 
 /**
  * Directories skipped by default during recursive scans (grep / glob / tree)
@@ -37,6 +36,12 @@ const DEFAULT_IGNORE_DIRS = [
 
 /** Hard cap on files visited by a single recursive scan (anti-freeze guard). */
 const MAX_WALK_FILES = 100000
+
+/** Hard cap on matches returned by a single grep call (aligned with the Python backends). */
+const MAX_GREP_MATCHES = 200
+
+/** Hard cap on the returned text of one matched line; longer lines are windowed on the match. */
+const MAX_GREP_MATCH_CHARS = 500
 
 /** Convert http:// to ws:// and https:// to wss:// */
 function httpToWs(url: string): string {
@@ -65,6 +70,13 @@ interface ClientCommand {
   request_id: string
   method: string
   params: Record<string, unknown>
+}
+
+/** One grep match, mirroring mambo_agents.backends.protocol.GrepMatch. */
+interface GrepMatch {
+  path: string
+  line: number
+  text: string
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +300,47 @@ class ApiClientConnection {
   }
 
   // ---------------------------------------------------------------------------
+  // Per-file serialization
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Tail promise per physical file path — serializes read-modify-write
+   * sequences on the same file.  Commands arrive concurrently (`ws.onmessage`
+   * does not await `handleCommand`), so without this two `edit` calls on one
+   * file both read the original content and the second write silently drops
+   * the first change.
+   */
+  private fileLockTail = new Map<string, Promise<unknown>>()
+
+  /** Lock key: canonical physical path, case-folded where the FS is. */
+  private lockKey(physical: string): string {
+    return process.platform === 'win32' ? physical.toLowerCase() : physical
+  }
+
+  /** Run *fn* while holding the lock for *key*; always releases. */
+  private async withFileLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.fileLockTail.get(key) ?? Promise.resolve()
+    const run = prev.then(() => fn())
+    // Tail never rejects, so a failed op does not poison the queue.
+    const tail = run.then(() => {}, () => {})
+    this.fileLockTail.set(key, tail)
+    try {
+      return await run
+    } finally {
+      if (this.fileLockTail.get(key) === tail) this.fileLockTail.delete(key)
+    }
+  }
+
+  /** Best-effort lock key for a command's `path` param (null = unresolvable). */
+  private fileLockKeyFor(params: Record<string, unknown>): string | null {
+    try {
+      return this.lockKey(this.resolvePath((params.path as string) || ''))
+    } catch {
+      return null
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Command dispatch
   // ---------------------------------------------------------------------------
 
@@ -307,7 +360,8 @@ class ApiClientConnection {
         case 'glob_files':    result = await this.handleGlobFiles(params); break
         case 'upload_files':  result = await this.handleUploadFiles(params); break
         case 'download_files':result = await this.handleDownloadFiles(params); break
-        case 'execute':       result = await this.handleExecute(params); break
+        case 'execute':       result = await this.handleExecute(params, request_id); break
+        case 'abort':         this.handleAbort(params); return  // 单向通知：不回复响应
         case 'delete_file':   result = await this.handleDelete(params); break
         default:              result = { error: `Unknown method: ${method}`, error_code: 'UNKNOWN_METHOD' }
       }
@@ -500,6 +554,12 @@ class ApiClientConnection {
   }
 
   private async handleReadFile(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const key = this.fileLockKeyFor(params)
+    if (!key) return this.handleReadFileImpl(params)
+    return this.withFileLock(key, () => this.handleReadFileImpl(params))
+  }
+
+  private async handleReadFileImpl(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const vpath = (params.path as string) || '/workspace'
     const offset = (params.offset as number) || 0
     const limit = (params.limit != null) ? (params.limit as number) : null
@@ -609,6 +669,12 @@ class ApiClientConnection {
   }
 
   private async handleWriteFile(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const key = this.fileLockKeyFor(params)
+    if (!key) return this.handleWriteFileImpl(params)
+    return this.withFileLock(key, () => this.handleWriteFileImpl(params))
+  }
+
+  private async handleWriteFileImpl(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const vpath = (params.path as string) || ''
     const content = (params.content as string) || ''
     const overwrite = (params.overwrite as boolean) || false
@@ -661,6 +727,12 @@ class ApiClientConnection {
   }
 
   private async handleEditFile(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const key = this.fileLockKeyFor(params)
+    if (!key) return this.handleEditFileImpl(params)
+    return this.withFileLock(key, () => this.handleEditFileImpl(params))
+  }
+
+  private async handleEditFileImpl(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const vpath = (params.path as string) || ''
     const oldStr = (params.old_string as string) || ''
     const newStr = (params.new_string as string) || ''
@@ -760,6 +832,13 @@ class ApiClientConnection {
       return { error: `路径不能是根目录 '/'；请使用子目录如 '/workspace'`, error_code: 'PATH_IS_ROOT' }
     }
 
+    if (offset < 0) {
+      return { error: `offset 不得为负数，当前为 ${offset}`, error_code: 'INVALID' }
+    }
+    if (limit !== undefined && limit < 1) {
+      return { error: `limit 必须为正数，当前为 ${limit}`, error_code: 'INVALID' }
+    }
+
     const base = this.resolvePath(vpath)
 
     // Path does not exist
@@ -782,16 +861,15 @@ class ApiClientConnection {
     log.info(`[ApiClient] handleGrepFiles: vpath=${vpath} physical=${base} pattern=${pattern} regex=${regex} glob=${glob}`)
 
     const isDir = fs.existsSync(base) && fs.statSync(base).isDirectory()
-    const MAX_GREP_MATCHES = 200
 
     // 1) Try ripgrep (fast native search)
     const rgMatches = await this._ripgrepGrep(pattern, base, isDir ? glob : undefined, regex, mergedIgnore)
     if (rgMatches !== null) {
       // Post-filter rg output: --glob uses gitignore semantics (not POSIX),
       // and ignore_dirs must be applied uniformly across both search paths.
-      const filtered: object[] = []
+      const filtered: GrepMatch[] = []
       for (const m of rgMatches) {
-        const mpath = (m as { path: string }).path
+        const mpath = m.path
         // ignore_dirs: parent-segment check (mirrors the backends' _in_ignored_dir)
         if (mergedIgnore.length > 0) {
           const rel = mpath.startsWith('/workspace/')
@@ -809,26 +887,11 @@ class ApiClientConnection {
         }
         filtered.push(m)
       }
-      // Sort by (path, line) — mirrors local.py's
-      // matches.sort(key=lambda m: (str(m.path), m.line))
-      filtered.sort((a, b) => {
-        const pa = (a as { path: string }).path
-        const pb = (b as { path: string }).path
-        if (pa !== pb) return pa < pb ? -1 : 1
-        return (a as { line: number }).line - (b as { line: number }).line
-      })
-      const effectiveLimit = limit !== undefined ? Math.min(limit, MAX_GREP_MATCHES) : MAX_GREP_MATCHES
-      const sliced = offset > 0 ? filtered.slice(offset) : filtered
-      const limited = limit !== undefined ? sliced.slice(0, limit) : sliced
-      return {
-        matches: limited,
-        truncated: (offset + effectiveLimit) < filtered.length,
-        total: filtered.length,
-      }
+      return this._finalizeGrep(filtered, pattern, regex, offset, limit)
     }
 
-    // 2) Node.js fallback
-    const matches: object[] = []
+    // 2) Node.js fallback — collect at most MAX_GREP_MATCHES (mirrors local.py)
+    const matches: GrepMatch[] = []
     const maxFileSize = 10 * 1024 * 1024
     let scannedCount = 0
 
@@ -873,12 +936,62 @@ class ApiClientConnection {
     }
 
     log.info(`[ApiClient] handleGrepFiles: found ${matches.length} matches`)
-    const total = matches.length
+    return this._finalizeGrep(matches, pattern, regex, offset, limit)
+  }
+
+  /** Apply the shared grep caps: offset/limit paging, MAX_GREP_MATCHES and
+   *  MAX_GREP_MATCH_CHARS. Mirrors mambo_agents.backends.protocol._apply_grep_limit
+   *  so the client and the server agree on the returned shape and semantics.
+   */
+  private _finalizeGrep(
+    matches: GrepMatch[],
+    pattern: string,
+    regex: boolean,
+    offset: number,
+    limit: number | undefined,
+  ): Record<string, unknown> {
+    // Sort by (path, line) — mirrors local.py's
+    // matches.sort(key=lambda m: (str(m.path), m.line))
+    const sorted = [...matches].sort((a, b) => {
+      if (a.path !== b.path) return a.path < b.path ? -1 : 1
+      return a.line - b.line
+    })
+    const total = sorted.length
+    if (total > 0 && offset >= total) {
+      return { error: `偏移量 ${offset} 超过匹配总数 (${total} 条)`, error_code: 'INVALID' }
+    }
     const effectiveLimit = limit !== undefined ? Math.min(limit, MAX_GREP_MATCHES) : MAX_GREP_MATCHES
-    const sliced = offset > 0 ? matches.slice(offset) : matches
-    const limited = limit !== undefined ? sliced.slice(0, limit) : sliced
-    const truncated = (offset + effectiveLimit) < total || total >= MAX_GREP_MATCHES
-    return { matches: limited, truncated, total }
+    const page = sorted.slice(offset, offset + effectiveLimit)
+    return {
+      matches: page.map(m => ({ ...m, text: this._truncateGrepLine(m.text, pattern, regex) })),
+      truncated: (offset + effectiveLimit) < total,
+      total,
+    }
+  }
+
+  /** Truncate one matched line to MAX_GREP_MATCH_CHARS, centering the window on the
+   *  match so the reason the line was returned stays visible
+   *  (mirrors protocol.py::_truncate_grep_line).
+   */
+  private _truncateGrepLine(text: string, pattern: string, regex: boolean): string {
+    if (text.length <= MAX_GREP_MATCH_CHARS) return text
+    try {
+      const source = regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const m = new RegExp(source).exec(text)
+      if (m) {
+        const surrounding = MAX_GREP_MATCH_CHARS - m[0].length - 2  // reserve for the "…" markers
+        if (surrounding > 0) {
+          const half = Math.floor(surrounding / 2)
+          let windowStart = Math.max(0, m.index - half)
+          const windowEnd = Math.min(text.length, windowStart + MAX_GREP_MATCH_CHARS - 2)
+          windowStart = Math.max(0, windowEnd - (MAX_GREP_MATCH_CHARS - 2))
+          return (windowStart > 0 ? '…' : '') +
+            text.slice(windowStart, windowEnd) +
+            (windowEnd < text.length ? '…' : '')
+        }
+      }
+    } catch { /* fall back to head truncation */ }
+    return text.slice(0, MAX_GREP_MATCH_CHARS - 1) + '…'
   }
 
   private async handleGlobFiles(params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -958,8 +1071,10 @@ class ApiClientConnection {
         this.checkEditPermission(item.path)
         const physical = this.resolvePath(item.path)
         const content = Buffer.from(item.content_b64, 'base64')
-        await fs.promises.mkdir(path.dirname(physical), { recursive: true })
-        await fs.promises.writeFile(physical, content)
+        await this.withFileLock(this.lockKey(physical), async () => {
+          await fs.promises.mkdir(path.dirname(physical), { recursive: true })
+          await fs.promises.writeFile(physical, content)
+        })
         results.push({ path: item.path, error: null })
       } catch (e) {
         results.push({ path: item.path, error: String(e) })
@@ -992,14 +1107,46 @@ class ApiClientConnection {
     return { results }
   }
 
-  private async handleExecute(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private runningExecs = new Map<string, ChildProcess>()
+
+  /** Kill the whole process tree rooted at *child* (not just the shell wrapper):
+   *  - Windows: taskkill /T /F terminates cmd.exe and all descendants.
+   *  - POSIX: detached:true makes the shell a process-group leader, so a
+   *    negative pid kills the entire group (shell + children).
+   */
+  private killProcessTree(child: ChildProcess): void {
+    if (!child.pid) return
+    try {
+      if (process.platform === 'win32') {
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      } else {
+        process.kill(-child.pid, 'SIGKILL')
+      }
+    } catch {
+      // Process already exited — nothing to kill.
+    }
+  }
+
+  /** Abort a running execute command (single-direction notification). */
+  private handleAbort(params: Record<string, unknown>): void {
+    const requestId = (params.request_id as string) || ''
+    const child = this.runningExecs.get(requestId)
+    if (!child) {
+      log.info(`[ApiClient] Abort ignored: no running exec for request_id=${requestId}`)
+      return
+    }
+    log.info(`[ApiClient] Aborting exec request_id=${requestId} pid=${child.pid}`)
+    this.killProcessTree(child)
+  }
+
+  private async handleExecute(params: Record<string, unknown>, requestId: string): Promise<Record<string, unknown>> {
     const command = (params.command as string) || ''
     // The server sends the timeout in SECONDS (aligned with the Python backends'
-    // subprocess.run semantics), but Node's child_process timeout option is in
-    // MILLISECONDS — convert, otherwise a 150s timeout becomes 150ms and fast
-    // commands are killed randomly.
+    // subprocess.run semantics), but Node's timer is in MILLISECONDS — convert,
+    // otherwise a 150s timeout becomes 150ms and fast commands are killed randomly.
     const timeout = (params.timeout as number) || 120
     const timeoutMs = timeout * 1000
+    const maxBuffer = 100 * 1024 * 1024
 
     // Decode raw bytes with UTF-8 first: modern CLIs emit UTF-8 by default,
     // and UTF-8 strict decoding rejects most non-UTF-8 byte streams.  GBK
@@ -1015,53 +1162,94 @@ class ApiClientConnection {
       }
     }
 
-    try {
-      // On Windows, use exec() — it runs `cmd.exe /d /s /c "<command>"` and the
-      // /s flag strips only the outermost quotes, so the command string reaches
-      // cmd.exe verbatim (inner quotes survive, mirrors LocalBackend's
-      // shell=True). execFile(['/c', command]) would rebuild the command line
-      // via libuv argv quoting, escaping " as \" — cmd.exe has no backslash
-      // escaping, so quoted arguments (e.g. findstr "a b c") get mangled.
-      // POSIX keeps the list form: execve passes argv directly, no escaping.
-      const execOpts = {
-        timeout: timeoutMs,
-        maxBuffer: 100 * 1024 * 1024,
-        cwd: this.rootDir,
-        encoding: 'buffer' as const,
-      }
-      const { stdout, stderr } = process.platform === 'win32'
-        ? await execAsync(command, execOpts)
-        : await execFileAsync('/bin/sh', ['-c', command], execOpts)
-      const outputParts: string[] = []
-      if (stdout && stdout.length > 0) outputParts.push(decode(stdout).trimEnd())
-      if (stderr && stderr.length > 0) {
-        for (const line of decode(stderr).trimEnd().split('\n')) {
-          outputParts.push(`[stderr] ${line}`)
+    return await new Promise<Record<string, unknown>>((resolve) => {
+      let stdout = Buffer.alloc(0)
+      let stderr = Buffer.alloc(0)
+      let timedOut = false
+      let truncated = false
+
+      // On Windows, use cmd.exe /d /s /c "<command>": the /s flag strips only
+      // the outermost quotes, so the command string reaches cmd.exe verbatim
+      // (inner quotes survive, mirrors LocalBackend's shell=True). execFile
+      // would rebuild the command line via libuv argv quoting, escaping " as
+      // \" — cmd.exe has no backslash escaping, so quoted arguments (e.g.
+      // findstr "a b c") get mangled. POSIX keeps the list form: execve
+      // passes argv directly, no escaping. detached is POSIX-only: it makes
+      // the shell a process-group leader (setsid) so kill(-pid) reaps the
+      // whole tree. On Windows it is both unnecessary (taskkill /T walks the
+      // parent-child tree) and harmful — libuv maps it to DETACHED_PROCESS,
+      // which gives every execute call its own visible console window.
+      const child = spawn(
+        process.platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+        process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command],
+        {
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          cwd: this.rootDir,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      this.runningExecs.set(requestId, child)
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        this.killProcessTree(child)
+      }, timeoutMs)
+
+      const append = (buf: Buffer, isErr: boolean): void => {
+        if (truncated) return
+        const next = Buffer.concat([isErr ? stderr : stdout, buf])
+        if (next.length > maxBuffer) {
+          truncated = true
+          this.killProcessTree(child)
+          return
         }
+        if (isErr) stderr = next
+        else stdout = next
       }
-      let output = outputParts.join('\n') || '<no output>'
+      child.stdout?.on('data', (d: Buffer) => append(d, false))
+      child.stderr?.on('data', (d: Buffer) => append(d, true))
 
-      const truncated = output.length > 100000
-      if (truncated) output = output.slice(0, 100000) + '\n... (output truncated)'
+      const finish = (): void => {
+        clearTimeout(timer)
+        this.runningExecs.delete(requestId)
+      }
 
-      return { output, exit_code: 0, truncated }
-    } catch (e: any) {
-      if (e.killed) {
-        return { output: `Command timed out after ${timeout} seconds`, exit_code: -1, truncated: false }
-      }
-      const errOut: Buffer | undefined =
-        (e.stdout && e.stdout.length > 0) ? e.stdout
-        : (e.stderr && e.stderr.length > 0) ? e.stderr
-        : undefined
-      return {
-        output: errOut ? decode(errOut) : `Error executing command: ${e.message}`,
-        exit_code: e.code ?? -1,
-        truncated: false,
-      }
-    }
+      child.on('close', (code) => {
+        finish()
+        if (timedOut) {
+          resolve({ output: `Command timed out after ${timeout} seconds`, exit_code: -1, truncated: false })
+          return
+        }
+        const outputParts: string[] = []
+        if (stdout.length > 0) outputParts.push(decode(stdout).trimEnd())
+        if (stderr.length > 0) {
+          for (const line of decode(stderr).trimEnd().split('\n')) {
+            outputParts.push(`[stderr] ${line}`)
+          }
+        }
+        let output = outputParts.join('\n') || '<no output>'
+        if (truncated || output.length > 100000) {
+          output = output.slice(0, 100000) + '\n... (output truncated)'
+          truncated = true
+        }
+        resolve({ output, exit_code: code ?? -1, truncated })
+      })
+
+      child.on('error', (err) => {
+        finish()
+        resolve({ output: `Error executing command: ${err.message}`, exit_code: -1, truncated: false })
+      })
+    })
   }
 
   private async handleDelete(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const key = this.fileLockKeyFor(params)
+    if (!key) return this.handleDeleteImpl(params)
+    return this.withFileLock(key, () => this.handleDeleteImpl(params))
+  }
+
+  private async handleDeleteImpl(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const vpath = (params.path as string) || ''
 
     let physical: string
@@ -1243,7 +1431,7 @@ class ApiClientConnection {
     glob: string | undefined,
     regex: boolean,
     ignoreDirs?: string[],
-  ): Promise<object[] | null> {
+  ): Promise<GrepMatch[] | null> {
     try {
       const args: string[] = ['--json', '--no-heading', '--hidden', '--no-ignore']
       if (!regex) args.push('-F')
@@ -1260,7 +1448,7 @@ class ApiClientConnection {
         encoding: 'utf-8',
       })
 
-      const matches: object[] = []
+      const matches: GrepMatch[] = []
       for (const line of stdout.split('\n')) {
         if (!line.trim()) continue
         try {

@@ -2,6 +2,7 @@
 
 import json
 import base64
+import hashlib
 from datetime import datetime as dt
 from typing import List, Dict, Any, Optional, Set, Tuple, Union
 
@@ -59,7 +60,9 @@ class MessageContextBuilder:
             max_context_messages: Optional[int] = None,
             slice_range: Optional[slice] = None,
             head_tail: Optional[Tuple[int, int]] = None,
-            language: Optional[str] = None
+            language: Optional[str] = None,
+            usage_model_provider: Optional[str] = None,
+            deepseek_provider_key: Optional[str] = None
     ):
         self.db = db
 
@@ -79,6 +82,12 @@ class MessageContextBuilder:
         self.slice_range = slice_range
         self.head_tail = head_tail
         self.language = language
+        # 重建 AIMessage 时用于回填 usage 的 provider 标记（须与摘要中间件所用模型的
+        # ls_provider 一致，供 LCSummarizationMiddleware 的 reported-token 兜底判定）。
+        self.usage_model_provider = usage_model_provider
+        # DeepSeek 运行时的上传缓存 provider_key：历史重建时据此把已上传图片还原为
+        # file_id 引用块（与 read 预上传钩子产出一致），避免 base64 回灌 ckpt。
+        self.deepseek_provider_key = deepseek_provider_key
 
         # 内部缓存，防止同一文件在单次装配中重复读取
         self._file_content_cache: Dict[Any, Any] = {}
@@ -340,6 +349,10 @@ class MessageContextBuilder:
         ``{"type": <image/audio/video/file>, "base64": ..., "mime_type": ...}``，
         否则重建的 tool result 与 ckpt 中的 ToolMessage 不一致，会破坏上下文缓存。
         注意：不能复用 ``_process_file_part_legacy`` 的 ``image_url`` API 格式。
+
+        DeepSeek 运行时（``deepseek_provider_key`` 非 None）优先把已上传过的图片还原为
+        read 预上传钩子产出的 ``{"type": "file", "file_id": ...}`` 引用块；查询未命中
+        回退内联 base64（请求期由模型层补传，下一轮重建自愈）。
         """
         file_service = FileService(self.db)
         blocks: List[Dict[str, Any]] = []
@@ -353,12 +366,60 @@ class MessageContextBuilder:
                 raw = await file_service.get_file_content(file_id)
             except Exception:
                 continue
+
+            file_type = getattr(m, "file_type", "file")
+            if self.deepseek_provider_key and file_type == "image":
+                ref = await self._resolve_uploaded_ref(self.deepseek_provider_key, raw)
+                if ref is not None:
+                    blocks.append(ref)
+                    continue
+
             blocks.append({
-                "type": getattr(m, "file_type", "file"),
+                "type": file_type,
                 "base64": base64.b64encode(raw).decode("utf-8"),
                 "mime_type": getattr(m, "mime_type", "application/octet-stream"),
             })
         return blocks
+
+    @staticmethod
+    async def _resolve_uploaded_ref(
+        provider_key: str, raw: bytes
+    ) -> Optional[Dict[str, Any]]:
+        """按内容摘要查询 DeepSeek 上传缓存；命中且未过期返回与 read 钩子一致的引用块。"""
+        try:
+            from backend.services import deepseek_file_service
+            cached = await deepseek_file_service.get_valid_file_id(
+                provider_key, hashlib.sha256(raw).hexdigest()
+            )
+        except Exception:
+            return None
+        if not cached:
+            return None
+        file_id, _expires_at = cached
+        return {"type": "file", "file_id": file_id}
+
+    @staticmethod
+    def _parse_usage_record(content: Any) -> Optional[Dict[str, Any]]:
+        """解析 Usage 子消息 content，转为 LangChain 的 usage_metadata 结构。
+
+        返回 ``{input_tokens, output_tokens, total_tokens}``；解析失败返回 ``None``。
+        """
+        try:
+            data = json.loads(content) if isinstance(content, str) else content
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        prompt = data.get("prompt_tokens")
+        completion = data.get("completion_tokens")
+        total = data.get("total_tokens")
+        if not (isinstance(prompt, int) and isinstance(completion, int) and isinstance(total, int)):
+            return None
+        return {
+            "input_tokens": prompt,
+            "output_tokens": completion,
+            "total_tokens": total,
+        }
 
     async def _convert_assistant_to_rounds(self, msg: MessageSchema, recency_rank: int) -> List[Dict[str, Any]]:
         # 按 createdAt 排序，保证时间顺序
@@ -370,6 +431,15 @@ class MessageContextBuilder:
         rounds: List[Dict[str, List]] = []
         current_round: Dict[str, List] = {"content_parts": [], "tool_calls": [], "tool_results": [], "last_sub_id": None, "run_uuid": None}
         seen_tool_in_round = False
+
+        # 收集 Usage 子消息（每次模型调用落一条），按 createdAt 顺序与 rounds 一一对应，
+        # 供重建 AIMessage 时回填 usage_metadata，使摘要中间件能按 provider 上报的
+        # 真实 token 数触发（见 LCSummarizationMiddleware 的 reported-token 兜底）。
+        usage_records: List[Optional[Dict[str, Any]]] = []
+        if self.usage_model_provider is not None:
+            for sub in sorted_subs:
+                if sub.type == schemas_enums.SubMessageType.USAGE.value:
+                    usage_records.append(self._parse_usage_record(sub.content))
 
         for sub in sorted_subs:
             is_mcp_tool = (sub.type == schemas_enums.SubMessageType.MCP_TOOL.value)
@@ -421,8 +491,11 @@ class MessageContextBuilder:
         if current_round["content_parts"] or current_round["tool_calls"]:
             rounds.append(current_round)
 
+        # Usage 与 round 一一对应（每次模型调用各一条），仅在数量吻合时回填，避免错位
+        usage_aligned = self.usage_model_provider is not None and len(usage_records) == len(rounds)
+
         result = []
-        for round_data in rounds:
+        for round_index, round_data in enumerate(rounds):
             assistant_msg: Dict[str, Any] = {"role": "assistant"}
             last_id = round_data.get("last_sub_id")
             if last_id:
@@ -452,6 +525,13 @@ class MessageContextBuilder:
             # 将 REASONING 内容放入独立字段（仅在有内容时添加，不影响其他模型）
             if reasoning_texts:
                 assistant_msg["reasoning_content"] = "".join(reasoning_texts)
+
+            # 回填该轮模型调用的真实 usage（provider 计数），供摘要中间件兜底判定与估算校正
+            if usage_aligned:
+                record = usage_records[round_index]
+                if record is not None:
+                    assistant_msg["usage_metadata"] = record
+                    assistant_msg["response_metadata"] = {"model_provider": self.usage_model_provider}
 
             result.append(assistant_msg)
             result.extend(round_data["tool_results"])

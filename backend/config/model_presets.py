@@ -271,18 +271,167 @@ _GLM_BIGMODEL_ONLY_MODELS: list[ModelPreset] = [
 ]
 
 # ============================================================
+# Gemini 参数分组
+# ============================================================
+
+# Gemini 4 系列（Argon / Carbon / Hydrogen / Neon，均 GA）
+#
+# 依据官方模型页（2026-11 核对）：
+#   - 采样参数由官方固定，自定义值被忽略：temperature 1.0 / topP 0.95 / topK 64、
+#     candidateCount 1；presence/frequency penalty 不接受。故不开放这些参数。
+#   - 思考档位：Argon / Carbon 为 low / medium / high（默认 medium）；
+#     Hydrogen / Neon 额外支持 xhigh（默认 high）。四者均拒绝 minimal 与
+#     thinking_budget（HTTP 400），minimal 由 model_factory 统一降级为 low。
+#   - 统一 1,048,576 上下文：输入 + 思考 + 输出共享；单段前台输出上限
+#     streaming 65,536 / 非 streaming 32,768。输出上限设得过小时思考会吃光预算，
+#     表现为"200 + 空正文 + finishReason=MAX_TOKENS"，故保留 max_tokens 可调。
+#   - 仅支持隐式缓存，显式 cachedContent 不支持；不支持 Live API。
+_GEMINI4_PARAMS = [
+    "max_tokens",
+    "stop",
+    "gemini::includeThoughts",
+    "gemini::reasoning_effort",
+]
+
+_GEMINI4_MODALITIES = ["text", "image", "audio", "video", "file"]
+
+# ============================================================
 # 模型预置注册表
 # key = api_host 域名（去除协议和路径），如 "api.deepseek.com"
 # ============================================================
 
 MODEL_PRESETS: dict[str, list[ModelPreset]] = {
-    "api.deepseek.com": [
-        # --- DeepSeek V4 系列（最新） ---
+    "generativelanguage.googleapis.com": [
+        # --- Gemini 4 Argon：复杂长程任务旗舰，默认 thinking medium ---
         ModelPreset(
-            modelId="deepseek-v4-flash",
-            name="DeepSeek V4 Flash",
+            modelId="models/gemini-4-argon",
+            name="Gemini 4 Argon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        # --- Gemini 4 Carbon：长程 Agent / 编码，额外支持 Office / OpenDocument 文档 ---
+        ModelPreset(
+            modelId="models/gemini-4-carbon",
+            name="Gemini 4 Carbon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        # --- Gemini 4 Hydrogen：日常编码/Agent，默认 thinking high，支持 xhigh ---
+        ModelPreset(
+            modelId="models/gemini-4-hydrogen",
+            name="Gemini 4 Hydrogen",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        # --- Gemini 4 Neon：低延迟编码/多步推理，默认 thinking high，支持 xhigh ---
+        ModelPreset(
+            modelId="models/gemini-4-neon",
+            name="Gemini 4 Neon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+    ],
+    # Agent Platform（原 Vertex AI）：modelId 用裸 ID（不带 models/ 前缀）。
+    # 该主机不支持用 API key 拉模型列表，此表作为候选清单；实际可用性取决于项目与区域。
+    "aiplatform.googleapis.com": [
+        ModelPreset(
+            modelId="gemini-4-neon",
+            name="Gemini 4 Neon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-4-argon",
+            name="Gemini 4 Argon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-4-carbon",
+            name="Gemini 4 Carbon",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-4-hydrogen",
+            name="Gemini 4 Hydrogen",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3.8-flash",
+            name="Gemini 3.8 Flash",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3.7-flash",
+            name="Gemini 3.7 Flash",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3.6-flash",
+            name="Gemini 3.6 Flash",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3.5-flash",
+            name="Gemini 3.5 Flash",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3.1-pro-preview",
+            name="Gemini 3.1 Pro (Preview)",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+        ModelPreset(
+            modelId="gemini-3-pro-preview",
+            name="Gemini 3 Pro (Preview)",
+            context_length=1_048_576,
+            max_output_tokens=65_536,
+            input_modalities=_GEMINI4_MODALITIES,
+            supported_parameters=_GEMINI4_PARAMS,
+        ),
+    ],
+    "api.deepseek.com": [
+        # --- DeepSeek V4.1 系列（最新） ---
+        # deepseek-flash：DeepSeek-V4.1-Flash-1017，支持文本+图像输入，默认思考模式
+        ModelPreset(
+            modelId="deepseek-flash",
+            name="DeepSeek Flash",
             context_length=1_000_000,
             max_output_tokens=384_000,
+            input_modalities=["text", "image"],
             supported_parameters=[
                 "temperature",
                 "top_p",
@@ -312,8 +461,25 @@ MODEL_PRESETS: dict[str, list[ModelPreset]] = {
                 "deepseek::reasoning_effort",
             ],
         ),
-        # --- 视觉模型（2026/08/21 发布，实验性质） ---
-        # 支持 JPEG/PNG/GIF/WebP 图片输入，纯文本能力与 V4-Flash 持平
+        # --- 旧版 Flash 别名（模型已下线，请求由 DeepSeek-V4.1-Flash-1017 承接，按 Flash 计费） ---
+        ModelPreset(
+            modelId="deepseek-v4-flash",
+            name="DeepSeek V4 Flash (Legacy)",
+            context_length=1_000_000,
+            max_output_tokens=384_000,
+            input_modalities=["text", "image"],
+            supported_parameters=[
+                "temperature",
+                "top_p",
+                "max_tokens",
+                "max_completion_tokens",
+                "frequency_penalty",
+                "presence_penalty",
+                "stop",
+                "deepseek::thinking.type",
+                "deepseek::reasoning_effort",
+            ],
+        ),
         ModelPreset(
             modelId="deepseek-v4-flash-vision-exp",
             name="DeepSeek V4 Flash Vision (Exp)",

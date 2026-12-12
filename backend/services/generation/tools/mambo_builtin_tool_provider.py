@@ -2,6 +2,7 @@
 
 import json
 import mimetypes
+import time
 from typing import List, Optional, Dict, Any, AsyncGenerator
 
 from langchain_core.tools import BaseTool
@@ -17,6 +18,11 @@ from backend.services.generation.core.instructions import (
 from backend.schemas import enums as schemas_enums
 from backend.schemas.message import McpToolContent, MultimodalMedia, SubMessageConfig
 from backend.models.base_model import generate_uuid
+from backend.services.generation.tools.media_utils import (
+    build_media_summary, make_media_filename, persist_media_blocks,
+)
+from backend.services.generation.agent.image_gen.standard import FILE_OUTPUT_TOOLS
+from backend.services.generation.agent.image_gen.sink import collect_file_ids, collect_file_paths
 
 
 class MamboAgentBuiltinToolProvider(BaseToolProvider):
@@ -134,28 +140,58 @@ class MamboAgentBuiltinToolProvider(BaseToolProvider):
         sub_id = self._tool_sub_msg_map.get(tool_call_id)
         cached_content = self._tool_info_cache.get(tool_call_id)
 
-        # --- show 工具特殊处理：额外创建 FILE 子消息 ---
-        if cached_content and cached_content.name == "show" and not is_error:
+        # --- 产出文件的工具特殊处理：额外创建 FILE 子消息 ---
+        if cached_content and cached_content.name in FILE_OUTPUT_TOOLS and not is_error:
             try:
                 data = json.loads(result_text)
 
                 if data.get("status") == "pending":
-                    yield CreateSubMessage(
-                        sub_message_id=generate_uuid(),
-                        type=schemas_enums.SubMessageType.FILE.value,
-                        sortOrder=2,
-                        status=schemas_enums.MessageStatus.WAITING,
-                        initial_content="",
-                        config=SubMessageConfig(
-                            context_participation_length=0,
-                            pending_file_path=data["path"],
-                            pending_file_timeout=data.get("timeout", 300),
-                            show_tool_mode=data.get("mode", "Normal"),
-                        ),
+                    # show 等待单个文件；异步一条龙会给出多个确定路径，
+                    # 每条路径登记一个待生成文件，并由 task_id 驱动后台下载。
+                    from backend.services.generation.agent.image_gen.standard import (
+                        pending_file_entries,
                     )
+
+                    for entry in pending_file_entries(data):
+                        yield CreateSubMessage(
+                            sub_message_id=generate_uuid(),
+                            type=schemas_enums.SubMessageType.FILE.value,
+                            sortOrder=2,
+                            status=schemas_enums.MessageStatus.WAITING,
+                            initial_content="",
+                            config=SubMessageConfig(
+                                context_participation_length=0,
+                                pending_file_path=entry["path"],
+                                show_file_path=entry["path"],
+                                pending_file_timeout=data.get("timeout", 300),
+                                pending_file_deadline=time.time()
+                                + float(data.get("timeout") or 300),
+                                show_tool_mode=data.get("mode", "Normal"),
+                                pending_image_task_id=data.get("task_id"),
+                                pending_image_prefix=data.get("prefix"),
+                                pending_image_count=data.get("count"),
+                                pending_image_generator=data.get("image_generator"),
+                                pending_image_seed=entry.get("seed"),
+                                image_run_id=tool_call_id,
+                                image_run_args=cached_content.get_argument_dict(),
+                            ),
+                        )
                 else:
-                    file_id = data.get("file_id")
-                    if file_id:
+                    # 兼容两种结果形态：
+                    #   show → {"file_id": ...}
+                    #   image_generate_show → {"files": [{"file_id": ..., "path": ...}, ...]}
+                    file_ids = self._collect_file_ids(data)
+                    run_args = cached_content.get_argument_dict()
+                    # show 的结果不含路径，其路径即调用参数 path
+                    arg_path = run_args.get("path")
+                    arg_path = arg_path if isinstance(arg_path, str) and arg_path else None
+                    paths_by_file = collect_file_paths(data)
+                    from backend.services.generation.agent.image_gen.standard import (
+                        file_seeds,
+                    )
+
+                    seeds_by_file = file_seeds(data)
+                    for file_id in file_ids:
                         yield CreateSubMessage(
                             sub_message_id=generate_uuid(),
                             type=schemas_enums.SubMessageType.FILE.value,
@@ -165,6 +201,10 @@ class MamboAgentBuiltinToolProvider(BaseToolProvider):
                             config=SubMessageConfig(
                                 context_participation_length=0,
                                 show_tool_mode=data.get("mode", "Normal"),
+                                show_file_path=paths_by_file.get(file_id) or arg_path,
+                                pending_image_seed=seeds_by_file.get(file_id),
+                                image_run_id=tool_call_id,
+                                image_run_args=run_args,
                             ),
                         )
             except (json.JSONDecodeError, KeyError, TypeError):
@@ -172,31 +212,14 @@ class MamboAgentBuiltinToolProvider(BaseToolProvider):
 
         # --- 多模态工具结果：保存媒体并写入 media 引用 ---
         if cached_content and media:
-            media_refs: List[MultimodalMedia] = []
-            for idx, blk in enumerate(media):
-                if not isinstance(blk, dict) or not blk.get("base64"):
-                    continue
-                file_id = generate_uuid()
-                file_type = str(blk.get("type") or "file")
-                mime_type = str(blk.get("mime_type") or "application/octet-stream")
-                filename = self._make_media_filename(cached_content, file_type, mime_type, idx)
-                base64_data = str(blk["base64"])
-                yield SaveAndPersistFile(
-                    file_id=file_id,
-                    filename=filename,
-                    base64_data=base64_data,
-                    mime_type=mime_type,
-                )
-                media_refs.append(MultimodalMedia(
-                    file_type=file_type,
-                    mime_type=mime_type,
-                    file_id=file_id,
-                    filename=filename,
-                    size_bytes=int(len(base64_data) * 3 / 4),
-                ))
+            media_refs, save_instructions = persist_media_blocks(
+                media, cached_content.get_argument_dict()
+            )
+            for instruction in save_instructions:
+                yield instruction
             if media_refs:
                 cached_content.media = media_refs
-                cached_content.result = self._build_media_summary(cached_content, media_refs)
+                cached_content.result = build_media_summary(media_refs)
 
         # --- 通用 MCP_TOOL 结果更新 ---
         if sub_id and cached_content:
@@ -220,68 +243,23 @@ class MamboAgentBuiltinToolProvider(BaseToolProvider):
         if isinstance(tool_content, McpToolContent):
             self._tool_info_cache[tool_call_id] = tool_content
 
-    _MEDIA_EXTENSIONS = {
-        "image": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif"},
-        "audio": {".wav", ".mp3", ".aiff", ".aac", ".ogg", ".flac"},
-        "video": {".mp4", ".mpeg", ".mov", ".avi", ".flv", ".webm", ".wmv"},
-        "file": {".pdf", ".ppt", ".pptx"},
-    }
+    @staticmethod
+    def _collect_file_ids(data: Dict[str, Any]) -> List[str]:
+        """从工具结果里收集待展示的文件 ID（兼容单文件与多文件两种形态）。"""
+        return collect_file_ids(data)
 
     @staticmethod
     def _make_media_filename(
         cached_content: McpToolContent, file_type: str, mime_type: str, idx: int
     ) -> str:
-        """从 read 工具参数 file_path 派生一个可读文件名，并保证扩展名合法。"""
-        base = ""
+        """从 read 工具参数 file_path 派生一个可读文件名（实现见 media_utils）。"""
         try:
             args_dict = cached_content.get_argument_dict()
         except Exception:
             args_dict = {}
-        if isinstance(args_dict, dict):
-            raw_path = str(
-                (args_dict.get("file_path") if isinstance(args_dict.get("file_path"), str) else "")
-                or (args_dict.get("path") if isinstance(args_dict.get("path"), str) else "")
-            )
-            if raw_path:
-                base = raw_path.replace("\\", "/").rstrip("/").split("/")[-1]
-        if not base:
-            ext_guess = mimetypes.guess_extension(mime_type) or ""
-            base = f"tool_{file_type}{ext_guess}"
-
-        allowed = MamboAgentBuiltinToolProvider._MEDIA_EXTENSIONS.get(file_type, set())
-        lower = base.lower()
-        if allowed and not any(lower.endswith(ext) for ext in allowed):
-            default_ext = ".png" if file_type == "image" else (
-                ".mp3" if file_type == "audio" else (
-                    ".mp4" if file_type == "video" else ".bin"
-                )
-            )
-            base = f"{base}{default_ext}"
-
-        if idx > 0:
-            if "." in base:
-                stem, ext = base.rsplit(".", 1)
-                base = f"{stem}_{idx}.{ext}"
-            else:
-                base = f"{base}_{idx}"
-        return base
+        return make_media_filename(args_dict, file_type, mime_type, idx)
 
     @staticmethod
     def _build_media_summary(cached_content: McpToolContent, refs: List[MultimodalMedia]) -> str:
-        """为多模态工具结果生成人类可读摘要（写入 result 供气泡/弹窗展示）。"""
-        labels = {"image": "图片", "audio": "音频", "video": "视频", "file": "文档"}
-        parts = []
-        for r in refs:
-            label = labels.get(r.file_type, "文件")
-            fn = r.filename or ""
-            size = r.size_bytes or 0
-            size_str = ""
-            if size:
-                if size < 1024:
-                    size_str = f"{size} B"
-                elif size < 1024 * 1024:
-                    size_str = f"{size / 1024:.1f} KB"
-                else:
-                    size_str = f"{size / (1024 * 1024):.1f} MB"
-            parts.append(f"{label}{' ' + fn if fn else ''}{' (' + size_str + ')' if size_str else ''}")
-        return "读取到" + "、".join(parts)
+        """为多模态工具结果生成人类可读摘要（实现见 media_utils）。"""
+        return build_media_summary(refs)

@@ -1,6 +1,7 @@
 # backend/services/generation/managers/default_manager.py
 
 import asyncio
+import json
 import logging
 import traceback
 from typing import AsyncGenerator, Optional, Dict, List, Set, Tuple, Any
@@ -17,7 +18,7 @@ from backend.services.mcp_connection_manager import McpConnectionError
 
 from backend.services.generation.core.instructions import (
     BaseInstruction, CreateSubMessage, AppendToSubMessage,
-    SetFinalStatus, InterruptGeneration, FailSubMessagesByMessage,
+    SetFinalStatus, InterruptGeneration, FinishRound, FailSubMessagesByMessage,
     UpdateSubMessageConfig, UpdateSubMessageStatus, UpdateZipHistorySubMessage,
     SetMessageCheckpointId
 )
@@ -35,6 +36,7 @@ from backend.services.generation.managers.stream_handlers.handlers import (
 )
 from backend.services.generation.managers.stream_handlers.finish_reason_classifier import FinishReasonClassifier
 from backend.services.generation.core.llm_io import SummarizationEventInfo
+from backend.services.generation.core.outcome import GenerationOutcome
 from backend.schemas.message import VersionSnapshotContent, VersionSnapshotFile, SubMessageConfig
 
 logger = logging.getLogger(__name__)
@@ -53,7 +55,10 @@ class DefaultGenerateManager(AbstractGenerateManager):
         self._pending_hitl_tool_calls = []
         self._recover_from_error = recover_from_error
         self._last_finish_reason: Optional[str] = None
+        # 独立业务结束结果（供群组邮箱提交判断）；None 表示尚未得出结论
+        self.outcome: Optional[GenerationOutcome] = None
         self._last_summarization_event: Optional[SummarizationEventInfo] = None
+        self._last_tail_tool_event: Optional[dict] = None
 
         self._version_snapshots: Dict[str, "VersionSnapshotContent"] = {}
 
@@ -172,6 +177,7 @@ class DefaultGenerateManager(AbstractGenerateManager):
                 initial_content=f"**生成已终止**：检测到配置的 MCP 服务不可用。\n\n错误信息：{e.error_message}"
             )
             yield SetFinalStatus(status=schemas_enums.MessageStatus.FAILED)
+            self.outcome = GenerationOutcome.FAILED
             return
 
         should_interrupt = False
@@ -182,6 +188,10 @@ class DefaultGenerateManager(AbstractGenerateManager):
                 # ── Summarization signal ──────────────────────────────────
                 if mode == "summarization":
                     self._last_summarization_event = event  # last-wins: cumulative final state
+                    continue
+                # ── Tail tool signal ──────────────────────────────────────
+                if mode == "tail_tool":
+                    self._last_tail_tool_event = event
                     continue
                 # ── Version snapshot signal ───────────────────────────────
                 if mode == "version_snapshot" and isinstance(event, dict):
@@ -221,6 +231,9 @@ class DefaultGenerateManager(AbstractGenerateManager):
                         if isinstance(instruction, InterruptGeneration):
                             context.should_interrupt = True
                             continue
+                        if isinstance(instruction, FinishRound):
+                            context.should_finish_round = True
+                            continue
                         yield instruction
 
                 # 从 Handler 链中提取最后一轮 finish_reason (last-wins)
@@ -236,6 +249,10 @@ class DefaultGenerateManager(AbstractGenerateManager):
                 # ask_user 多中断：不 break，让后续 __interrupt__ 事件继续流入
                 if context.should_interrupt:
                     should_interrupt = True
+                    break
+
+                # 轮次正常收尾（如 suggest 已输出建议）：停止消费后续事件，但不算中断
+                if context.should_finish_round:
                     break
         except asyncio.CancelledError:
             raise
@@ -283,6 +300,8 @@ class DefaultGenerateManager(AbstractGenerateManager):
                 initial_content=snapshot.to_json_string(),
                 config=SubMessageConfig(context_participation_length=0),
             )
+        # ── 尾部工具调用(TailToolMiddleware)已由中间件直接落库为 is_tail_tool 子消息,
+        #    此处不再重复产出汇总子消息(见 tail_tool_middleware._persist_tail_round)。──
         # ── Record checkpoint_id for branch tracking ──
         saved = await self._get_interrupt_checkpoint(chat_id)
         if saved:
@@ -291,10 +310,32 @@ class DefaultGenerateManager(AbstractGenerateManager):
                 checkpoint_id=saved.checkpoint["id"],
             )
 
+        # ── 计算独立业务结束结果（供群组邮箱提交判断）──
+        abnormal_finish = False
+        if self._last_finish_reason:
+            try:
+                abnormal_finish = bool(FinishReasonClassifier.get_user_message(self._last_finish_reason))
+            except Exception:
+                abnormal_finish = False
+        if should_interrupt:
+            self.outcome = (
+                GenerationOutcome.WAITING_USER
+                if self._hitl_batch_id is not None
+                else GenerationOutcome.WAITING_REVIEW
+            )
+        elif abnormal_finish:
+            self.outcome = GenerationOutcome.FAILED
+        else:
+            self.outcome = GenerationOutcome.NORMAL_COMPLETED
+
         async for instruction in self._finalize_generation(is_interrupted=should_interrupt):
             yield instruction
 
     async def _finalize_generation(self, is_interrupted: bool = False) -> AsyncGenerator[BaseInstruction, None]:
+        for handler in self._handlers:
+            for instruction in handler.finalize_instructions():
+                yield instruction
+
         for sub_id in list(self._created_stream_ids):
             if sub_id.endswith('-R'):
                 yield UpdateSubMessageConfig(sub_message_id=sub_id, config=SubMessageConfig(is_minimal=True))
@@ -359,7 +400,8 @@ class DefaultGenerateManager(AbstractGenerateManager):
             elif isinstance(exception, asyncio.CancelledError):
                 error_message = "生成被用户取消。"
             else:
-                error_message = f"发生未处理的异常: {str(exception)}"
+                detail = str(exception) or repr(exception)
+                error_message = f"发生未处理的异常: {type(exception).__name__}: {detail}"
             error_stack = traceback.format_exc()
 
         # 统一将所有 GENERATING 状态的子消息批量标记为 FAILED（含 reasoning 折叠处理）

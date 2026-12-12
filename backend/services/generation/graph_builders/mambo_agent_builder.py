@@ -25,7 +25,7 @@ from mambo_agents import (
     HybridWorkspaceBackend,
     StoreBackend,
 )
-from mambo_agents.backends.protocol import MultimodalDescriber, ToolTimeouts
+from mambo_agents.backends.protocol import FileUploader, MultimodalDescriber, ToolTimeouts
 from mambo_agents.backends.schemas import VirtualPath
 from mambo_agents.backends.local import LocalBackend
 from mambo_agents.middleware.security_review import SecurityReviewConfig
@@ -52,15 +52,43 @@ from backend.schemas.enums import BackendType
 # 缓存友好：限制单次 read / grep 的注入量，避免大工具结果拖垮缓存命中率
 _READ_CHARS = 10_000
 _GREP_MATCHES = 200
+# 单条 grep 匹配的最大字符数（超出部分围绕匹配位置开窗截断）
+_GREP_MATCH_CHARS = 500
 
 # 缓存友好：工具结果（execute/tree 等）估算 token 超过此值即落盘（eviction），
 # 仅返回预览+文件路径给模型，避免大工具结果拖垮缓存命中率
 _EVICT_TOKENS = 8_000
 
+# task 断点续连：同一个断点（continue_id）最多允许发起多少条续连分支。
+# mambo-agents 默认仅 2，主代理在断点上反复尝试时会误判"分支已满"（branched_out），
+# 这里放宽到 50；真正的链长上限仍由 agentParameters.max_continue_attempts 控制。
+_SUBAGENT_MAX_CHILDREN = 50
+
 
 def _make_session_factory() -> Callable[[], AsyncSession]:
     """创建异步 session 工厂，用于 MamboResourceBackend 的数据库访问。"""
     return lambda: AsyncSessionLocal()
+
+
+def _resolve_tail_task_tools(tt_cfg: dict, agent_tools) -> None:
+    """把 ``tt_cfg['tasks']`` 中按名绑定的工具,从 ``agent_tools`` 解析为可执行对象补进 ``tt_cfg['tools']``。
+
+    仅能解析确实存在于 ``agent_config.tools`` 的工具(如 KB / ask_user / 外部工具);
+    内置工具(ls/read/…)由 BackendToolsMiddleware 提供、MCP 工具默认 wrapped 模式,构建期取不到
+    独立对象,故不会被解析(它们仍会作为尾部任务出现在触发语中,但执行时会被跳过)。
+    """
+    tasks = tt_cfg.get("tasks") or []
+    if not tasks:
+        return
+    by_name = {t.name: t for t in (agent_tools or [])}
+    tools = list(tt_cfg.get("tools") or [])
+    existing = {t.name for t in tools}
+    for task in tasks:
+        tool = by_name.get(task.get("name"))
+        if tool is not None and tool.name not in existing:
+            tools.append(tool)
+            existing.add(tool.name)
+    tt_cfg["tools"] = tools
 
 
 def _make_store_backend(
@@ -145,6 +173,7 @@ def _build_mambo_backend(
     thread_id: str | None = None,
     multimodal_describer: MultimodalDescriber | None = None,
     tool_timeouts: ToolTimeouts | None = None,
+    file_uploader: FileUploader | None = None,
 ) -> BackendProtocol | None:
     """构建 Mambo Agent 的完整 Backend 体系。
 
@@ -160,6 +189,8 @@ def _build_mambo_backend(
             图构建路径不传（运行时从 graph config 解析）；独立场景
             （如消息创建时写入副本）必须传 chat_id，避免落到 __default__ namespace。
         multimodal_describer: 多模态描述器，装配到所有后端（含 Hybrid 层兜底）。
+        file_uploader: read 工具预上传钩子（仅 DeepSeek 模型装配）；None 表示不启用，
+            多模态结果保持内联 base64。
 
     Returns:
         HybridWorkspaceBackend 或 None（交给 create_mambo_agent 用默认 StoreBackend）
@@ -207,6 +238,7 @@ def _build_mambo_backend(
             max_grep_matches=_GREP_MATCHES,
             multimodal_describer=multimodal_describer,
             tool_timeouts=tool_timeouts,
+            file_uploader=file_uploader,
         )
 
     # ---- 1. 确定 real_backend：default_backend_id > 列表第一位 ----
@@ -278,6 +310,7 @@ def _build_mambo_backend(
         max_grep_matches=_GREP_MATCHES,
         multimodal_describer=multimodal_describer,
         tool_timeouts=tool_timeouts,
+        file_uploader=file_uploader,
     )
 
 
@@ -331,6 +364,7 @@ def _build_any_backend(
             enable_execute=execute_enabled,
             max_read_chars=_READ_CHARS,
             max_grep_matches=_GREP_MATCHES,
+            max_grep_match_chars=_GREP_MATCH_CHARS,
             multimodal_describer=multimodal_describer,
         )
 
@@ -440,6 +474,13 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
 
         model = ModelFactory.create_model(agent_config.llm_config, run_time_config)
 
+        # DeepSeek：为 read 工具装配图片预上传钩子（Files API file_id 引用块进入
+        # checkpoint / 请求体，替代内联 base64）；其他 provider 返回 None（不启用）。
+        from backend.services.generation.worker.deepseek_file_uploader import (
+            build_file_uploader_for_model,
+        )
+        file_uploader = build_file_uploader_for_model(model)
+
         # --- Build subagents ---
         compiled_subagents: List[SubAgent | CompiledSubAgent] = []
 
@@ -494,6 +535,7 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
             store=store,
             multimodal_describer=describer,
             tool_timeouts=tool_timeouts,
+            file_uploader=file_uploader,
         )
 
         # --- Tools ---
@@ -512,14 +554,28 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
         # --- General Purpose (opt-in) ---
         include_general_purpose = getattr(agent_config, 'include_general_purpose', False)
 
+        # --- task 断点续连上限（1 次初始执行 + N 次续连；默认 3）---
+        try:
+            max_continue_attempts = int(getattr(agent_config, 'max_continue_attempts', 3) or 3)
+        except (TypeError, ValueError):
+            max_continue_attempts = 3
+        max_continue_attempts = max(1, max_continue_attempts)
+
         # --- Summarization (opt-in) ---
         summarization = None
         if getattr(agent_config, 'enable_summarization', False) and agent_config.summarization_config:
             cfg = agent_config.summarization_config
+            # 仅对会把 reasoning 重新回传 provider 的模型（如 DeepSeek）把 reasoning 计入
+            # 本地预估，否则会高估 token 导致过早压缩。cfg 显式指定时以其为准，否则按 worker_type 判定。
+            include_reasoning = cfg.get("include_reasoning")
+            if include_reasoning is None:
+                _worker_type = (getattr(agent_config.llm_config, "parameters", None) or {}).get("_worker_type")
+                include_reasoning = ModelFactory.resends_reasoning(_worker_type)
             summarization = {
                 "trigger": (cfg["trigger_type"], cfg["trigger_value"]),
                 "keep": (cfg["keep_type"], cfg["keep_value"]),
                 "offload_to_backend": cfg.get("offload_to_backend", False),
+                "include_reasoning": include_reasoning,
             }
 
         # --- Planning (opt-in, default on) ---
@@ -554,6 +610,7 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
                 review_mode="agent",
                 agent_max_steps=sr_config.agent_max_steps or 10,
                 tool_unpackers=tool_unpackers,
+                language=getattr(sr_config, "language", None),
             )
 
         # --- Memory sources（长期记忆） ---
@@ -610,6 +667,56 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
                 session_factory=_make_session_factory(),
             )
 
+        # --- Image generation middleware (opt-in, requires agent image gen config) ---
+        _image_gen_middleware = None
+        _image_gen_entries = list(getattr(agent_config, 'image_gen_standards', None) or [])
+        if _image_gen_entries:
+            from backend.services.generation.agent.image_gen.middleware import (
+                build_image_gen_middleware,
+            )
+            from backend.services.generation.agent.image_gen.standard import (
+                IMAGE_TOOL_GENERATE_SHOW,
+                IMAGE_TOOL_NAMES,
+            )
+            _image_gen_tools = list(getattr(agent_config, 'image_gen_tools', None) or [])
+            if not _image_gen_tools:
+                # 兜底：未显式指定工具集时保持契约三件套
+                _image_gen_tools = list(IMAGE_TOOL_NAMES)
+            _with_generate_show = IMAGE_TOOL_GENERATE_SHOW in _image_gen_tools
+            _image_gen_middleware = build_image_gen_middleware(
+                _image_gen_entries,
+                backend,
+                session_factory=(
+                    _make_session_factory() if _with_generate_show else None
+                ),
+                enable_standard_tools=any(
+                    name in _image_gen_tools for name in IMAGE_TOOL_NAMES
+                ),
+                enable_generate_show=_with_generate_show,
+            )
+
+        # --- Tail tool middleware (opt-in; enable_suggest 时注入 suggest 尾部工具) ---
+        _tail_tool_middleware = None
+        tt_cfg = dict(getattr(agent_config, 'tail_tool_config', None) or {})
+        if getattr(agent_config, 'enable_suggest', False):
+            from backend.services.generation.agent.suggest_tail_tool import (
+                merge_suggest_into_tail_config,
+            )
+            tt_cfg = merge_suggest_into_tail_config(
+                tt_cfg,
+                session_factory=_make_session_factory(),
+                message_id=run_time_config.message_id,
+            )
+        if tt_cfg:
+            from backend.services.generation.agent.tail_tool_middleware import (
+                build_tail_tool_middleware,
+            )
+            _tail_tool_middleware = build_tail_tool_middleware(
+                tt_cfg,
+                session_factory=_make_session_factory(),
+                message_id=run_time_config.message_id,
+            )
+
         # --- Merge middlewares ---
         _middlewares: list = []
         if _plan_middleware:
@@ -618,10 +725,31 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
             _middlewares.append(_version_control_middleware)
         if _show_middleware:
             _middlewares.append(_show_middleware)
+        if _image_gen_middleware:
+            _middlewares.append(_image_gen_middleware)
+        # goal_loop 显式排到尾部中间件之前：wrap_model_call 由外到内，靠后者的 request
+        # 已包含靠前者的 system 注入，使尾部中间件捕获的 request 与主调用完全一致。
+        if goal_loop is not None:
+            _middlewares.append(goal_loop.build_middleware())
+            goal_loop = None
+        if _tail_tool_middleware:
+            _middlewares.append(_tail_tool_middleware)
 
         # --- MCP middleware（插到最前面，让 system prompt 尽早注入）---
         if mcp_middleware is not None:
             _middlewares.insert(0, mcp_middleware)
+
+        # --- 子代理参数：用 SubAgentConfig 承载 max_continue_attempts ---
+        # 纯 list 形态无法传递续连上限，故统一包一层；include_general_purpose 仍走下方
+        # 独立参数（SubAgentConfig 内该字段保持 None 以回落到入参）。
+        subagents_arg: Any = compiled_subagents if compiled_subagents else None
+        if compiled_subagents or include_general_purpose:
+            from mambo_agents.middleware.subagents import SubAgentConfig
+            subagents_arg = SubAgentConfig(
+                subagents=compiled_subagents or None,
+                max_continue_attempts=max_continue_attempts,
+                max_children=_SUBAGENT_MAX_CHILDREN,
+            )
 
         return create_mambo_agent(
             name=agent_config.name,
@@ -633,7 +761,7 @@ class MamboAgentGraphBuilder(BaseGraphBuilder):
                 if agent_config.system_prompt
                 else None
             ),
-            subagents=compiled_subagents if compiled_subagents else None,
+            subagents=subagents_arg,
             include_general_purpose=include_general_purpose,
             summarization=summarization,
             tools=tools if tools else None,

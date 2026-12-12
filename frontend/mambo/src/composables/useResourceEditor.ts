@@ -311,6 +311,28 @@ export function useResourceEditor(props: {
     }
   }
 
+  async function handleDeleteVersions(versionIds: string[]) {
+    if (!props.resource || versionIds.length === 0) return
+
+    try {
+      await ElMessageBox.confirm(
+        t('resource.version.confirmDeleteBatch', { count: versionIds.length }),
+        t('resource.version.batchDelete'),
+        {
+          type: 'warning',
+          confirmButtonText: t('common.action.confirm'),
+          cancelButtonText: t('common.action.cancel'),
+        }
+      )
+      for (const versionId of versionIds) {
+        await resourceStore.deleteVersion(props.resource.id, versionId)
+      }
+      ElMessage.success(t('resource.version.deleteBatchSuccess', { count: versionIds.length }))
+    } catch {
+      /* User canceled */
+    }
+  }
+
   // --- Watchers ---
   watch(
     () => props.resource,
@@ -322,6 +344,11 @@ export function useResourceEditor(props: {
         } else {
           if (newSelection.kb_id !== oldSelection?.kb_id) {
             viewMode.value = 'editor'
+          }
+          // 详情刷新后（如删除版本），正在查看的版本可能已不存在，需回退到活跃版本
+          const viewingVersion = loadedVersionInEditor.value
+          if (viewingVersion && !newSelection.versions?.some((v) => v.id === viewingVersion.id)) {
+            loadedVersionInEditor.value = null
           }
           if (!loadedVersionInEditor.value) {
             resetForm()
@@ -365,6 +392,7 @@ export function useResourceEditor(props: {
     handleSetActiveVersion,
     handleReorderVersions,
     handleDeleteVersion,
+    handleDeleteVersions,
     openNewVersionDialog,
     handleConfirmNewVersion,
   }

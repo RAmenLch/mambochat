@@ -1,6 +1,6 @@
 # ![mambo](img/logo_hajimi.svg) MamboChat
 
-![Version](https://img.shields.io/badge/version-1.3.1-blue)
+![Version](https://img.shields.io/badge/version-1.4.0-blue)
 ![License](https://img.shields.io/badge/license-GPLv3-green)
 ![Vue](https://img.shields.io/badge/frontend-Vue3%20%2B%20ElementPlus-42b883)
 ![FastAPI](https://img.shields.io/badge/backend-FastAPI%20%2B%20Python3.11-009688)
@@ -15,21 +15,28 @@
 **Feature Preview & Usage**: [User Guide](./Tutorial_EN.md)
 
 *   **🤖 Multi-Model Aggregation**
-    *   Support for multiple providers including OpenAI, Google, DeepSeek, etc. See [Verification Records](./CheckRecord_EN.md) for model compatibility.
+    *   Support for multiple providers including OpenAI, Google (with Gemini 4 and Agent Platform), DeepSeek, etc. See [Verification Records](./CheckRecord_EN.md) for model compatibility.
     *   Custom API Host and proxy configuration.
     *   Automatic model capability detection (context length, vision, thinking mode) for hassle-free integration of Chinese models.
-    *   Unified management for chat and embedding models.
+    *   Unified management for chat, embedding, and dedicated image generation models.
     *   Model favorites and grouping.
 *   **🤖 [Mambo Agent](https://github.com/RAmenLch/mambo_agents)**
     *   **Complex Task Execution**: Capable of reading/writing files, executing commands, nested sub-agent invocation, and performing remote server operations.
-    *   **Real-time File Preview**: Files and images are displayed in real time as the AI reads them, with GalGame mode for image display.
-    *   **AI Safety Pre-review**: Optionally designate a review model — only risky operations require manual confirmation. Review conditions are customizable.
-    *   **Resource Version Snapshots**: Automatic versioning on file writes/edits/deletes, with rollback at any time.
+    *   **Resumable Sub-Agents & Tool Resilience**: Failed or interrupted sub-agents can resume from their completed progress, general-purpose sub-agents automatically inherit MCP tools, and single tool errors no longer abort the whole turn.
+    *   **Real-time File Preview**: Files and images are displayed in real time as the AI reads or generates them, with GalGame and Group display modes.
+    *   **AI Safety Pre-review**: Optionally designate a review model — only risky operations require manual confirmation, with inline review rationale and customizable rules.
+    *   **Resource Version Snapshots**: Automatic versioning on file writes/edits/deletes, with batch cleanup and rollback at any time.
     *   **Long-term Memory**: Mount a dedicated memory resource so the AI remembers long-term preferences and writes back newly learned content.
     *   **Auto Conversation Compression**: Chain summaries compress conversation history without losing in-progress plans.
     *   **Task Loop**: the Agent automatically executes over multiple rounds until the goal is met, conditions are satisfied, or the round limit is reached — with both "let AI plan it" and "follow my rules" modes.
     *   **Smart MCP Integration**: Tools are exposed directly when few; automatically switches to on-demand query mode when many.
     *   Agents can be equipped with resources, MCP tools, Skill packs, and collaborate with SSH / Local / Resource / API Backends.
+*   **👥 Group Chat**
+    *   Coordinate multiple Agents in one group conversation via mail exchange, with attachment support and optional manual mail review.
+    *   Duplicate a group chat up to any round to branch and explore alternative directions.
+*   **🎨 Multi-Backend AI Image Generation**
+    *   Unified support for MCP image servers, chat-based image models, and dedicated image APIs (OpenAI Images / OpenRouter Images).
+    *   Attach multiple image generators to a single Agent for automatic selection, with async generation, reference images, seed reproducibility, grouped reruns, and timeout recovery.
 *   **🔧 LLM Runtime Environments (Backend)**
     *   **SSH Backend**: Connect to remote Linux servers via SSH/SFTP, enabling the Agent to directly operate remote files and execute commands.
     *   **API Client/Backend**: Run a Windows client locally that connects back to the server via WebSocket, allowing a public Agent to operate your local machine from behind a NAT network.

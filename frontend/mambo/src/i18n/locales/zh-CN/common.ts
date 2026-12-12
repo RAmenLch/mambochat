@@ -2,11 +2,16 @@ export default {
   test: '测试文本',
   noData: '暂无数据',
   none: '无',
+  state: {
+    on: '开启',
+    off: '关闭',
+  },
   status: {
     enabled: '已启用',
     disabled: '未启用',
     searching: '正在搜索...',
     loading: '加载中...',
+    saving: '保存中...',
     noData: '暂无数据',
     connectionFailed: '连接失败',
     unspecified: '未指定',
@@ -60,6 +65,8 @@ export default {
     confirmDelete: '确定要删除吗？',
     createFailed: '创建失败',
     noData: '暂无数据',
+    noDescription: '暂无描述',
+    selectSameLevelOnly: '仅支持选择同一层级的内容',
   },
   error: {
     unknown: '发生未知错误',

@@ -10,8 +10,9 @@
           <div class="tool-header">
             <div class="tool-status-icon">
               <el-icon v-if="isReviewType && !currentDecision" color="var(--el-color-warning)" :size="22"><Warning /></el-icon>
-              <el-icon v-else-if="isGenerating" class="is-loading" :size="22"><Loading /></el-icon>
-              <el-icon v-else-if="mcpTool?.is_error" color="var(--el-color-danger)" :size="22"><CircleClose /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'generating'" class="is-loading" :size="22"><Loading /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'error'" color="var(--el-color-danger)" :size="22"><CircleClose /></el-icon>
+              <el-icon v-else-if="toolVisualState === 'interrupted'" color="var(--el-color-warning)" :size="22"><Warning /></el-icon>
               <el-icon v-else color="var(--el-color-success)" :size="22"><CircleCheck /></el-icon>
             </div>
             <div class="tool-title-area">
@@ -32,9 +33,27 @@
           </div>
 
           <div class="tool-body">
+            <!-- 子 Agent 追踪步骤 -->
+            <div class="tool-section subagent-section" v-if="taskSubSteps.length > 0 || taskSubStepsLoading">
+              <button class="subagent-toggle" @click="subagentExpanded = !subagentExpanded">
+                <el-icon :size="14">
+                  <ArrowDown v-if="subagentExpanded" />
+                  <ArrowRight v-else />
+                </el-icon>
+                <span class="subagent-title">🤖 {{ t('chat.subagent.tracking') }}</span>
+                <span class="subagent-count">{{ t('chat.subagent.steps', { count: taskSubSteps.length }) }}</span>
+                <span v-if="taskDurationText" class="subagent-count">{{ t('chat.subagent.elapsed', { duration: taskDurationText }) }}</span>
+              </button>
+              <MobileTaskSubAgentPanel
+                v-if="subagentExpanded"
+                :steps="taskSubSteps"
+                :security-review-map="securityReviewMap"
+                :review-tool-map="reviewToolMap"
+              />
+            </div>
             <!-- Editable Args (ReviewTool only) -->
             <div class="tool-section" v-if="isReviewType">
-              <div class="section-label">参数{{ hasSchema ? '（可编辑）' : '' }}</div>
+              <div class="section-label">{{ t('chat.message.mcp.arguments') }}{{ hasSchema ? t('chat.message.mcp.argEditable') : '' }}</div>
               <div v-if="hasSchema" class="args-form">
                 <div v-for="(prop, key) in schemaProperties" :key="key" class="arg-field">
                   <label class="arg-label">{{ key }}</label>
@@ -72,26 +91,42 @@
                     class="arg-input textarea"
                   ></textarea>
                 </div>
-                <div v-if="!currentArgs || Object.keys(currentArgs).length === 0" class="empty-hint">无参数</div>
+                <div v-if="!currentArgs || Object.keys(currentArgs).length === 0" class="empty-hint">{{ t('chat.message.mcp.noArguments') }}</div>
               </div>
             </div>
 
             <!-- Read-only Args (McpTool only) -->
             <div class="tool-section" v-if="!isReviewType">
-              <div class="section-label">参数</div>
+              <div class="section-label">{{ t('chat.message.mcp.arguments') }}</div>
               <div v-if="currentArgs && Object.keys(currentArgs).length > 0" class="args-list">
                 <div v-for="(val, key) in currentArgs" :key="key" class="arg-row">
                   <span class="arg-key">{{ key }}</span>
-                  <pre v-if="isMultiline(val)" class="arg-val">{{ formatArg(val) }}</pre>
+                  <pre
+                    v-if="isMultiline(val)"
+                    class="arg-val"
+                    :class="{ 'is-expanded': expandedArgs[key] }"
+                  >{{ formatArg(val) }}</pre>
                   <span v-else class="arg-val inline">{{ formatArg(val) }}</span>
+                  <button
+                    v-if="isMultiline(val) && isLongText(formatArg(val))"
+                    class="expand-toggle"
+                    @click="expandedArgs[key] = !expandedArgs[key]"
+                  >
+                    <el-icon :size="12">
+                      <ArrowUp v-if="expandedArgs[key]" />
+                      <ArrowDown v-else />
+                    </el-icon>
+                    <span v-if="expandedArgs[key]">{{ t('chat.message.mcp.collapseContent') }}</span>
+                    <span v-else>{{ t('chat.message.mcp.expandFullContent', { count: formatArg(val).length }) }}</span>
+                  </button>
                 </div>
               </div>
-              <div v-else class="empty-hint">无参数</div>
+              <div v-else class="empty-hint">{{ t('chat.message.mcp.noArguments') }}</div>
             </div>
 
             <!-- Result (McpTool only) -->
             <div v-if="activeMsg?.type === 'McpTool'" class="tool-section">
-              <div class="section-label">结果</div>
+              <div class="section-label">{{ t('chat.message.mcp.result') }}</div>
               <template v-if="mcpTool?.media?.length">
                 <div v-for="m in mcpTool.media" :key="m.file_id" class="mcp-tool-media">
                   <img v-if="m.file_type === 'image'" :src="mcpMediaUrl(m)" alt="" class="mcp-tool-media-img" />
@@ -102,32 +137,44 @@
                   </a>
                 </div>
               </template>
-              <div class="result-box" :class="{ 'is-error': mcpTool?.is_error }">
-                {{ mcpTool?.result || '无结果' }}
+              <div class="result-box" :class="{ 'is-error': mcpTool?.is_error, 'is-expanded': isResultExpanded }">
+                {{ mcpTool?.result || t('chat.message.mcp.noResult') }}
               </div>
+              <button
+                v-if="isResultLong"
+                class="expand-toggle"
+                @click="isResultExpanded = !isResultExpanded"
+              >
+                <el-icon :size="12">
+                  <ArrowUp v-if="isResultExpanded" />
+                  <ArrowDown v-else />
+                </el-icon>
+                <span v-if="isResultExpanded">{{ t('chat.message.mcp.collapseContent') }}</span>
+                <span v-else>{{ t('chat.message.mcp.expandFullContent', { count: mcpTool?.result?.length ?? 0 }) }}</span>
+              </button>
             </div>
 
             <!-- Security Review -->
             <div v-if="securityReview" class="tool-section security-section" :class="{ 'is-failed': !securityReview.passed }">
-              <div class="section-label">🛡️ 安全审核</div>
+              <div class="section-label">🛡️ {{ t('chat.message.mcp.securityReview') }}</div>
               <div class="security-info">
-                <span class="security-level">风险等级: {{ securityReview.risk_level }}</span>
+                <span class="security-level">{{ t('chat.message.mcp.riskLevel') }}: {{ securityReview.risk_level }}</span>
                 <span class="security-reason">{{ securityReview.reason }}</span>
               </div>
             </div>
 
             <!-- Reject Reason -->
             <div v-if="showRejectInput" class="tool-section">
-              <div class="section-label">拒绝原因</div>
+              <div class="section-label">{{ t('chat.message.mcp.rejectReason') }}</div>
               <textarea
                 v-model="rejectReason"
                 rows="3"
-                placeholder="请输入拒绝原因（可选）"
+                :placeholder="t('chat.message.mcp.rejectReasonPrompt')"
                 class="reject-textarea"
               ></textarea>
               <div class="reject-actions">
-                <button class="mini-btn cancel" @click="showRejectInput = false">取消</button>
-                <button class="mini-btn confirm" @click="confirmReject">确认拒绝</button>
+                <button class="mini-btn cancel" @click="showRejectInput = false">{{ t('common.action.cancel') }}</button>
+                <button class="mini-btn confirm" @click="confirmReject">{{ t('chat.message.mcp.confirmReject') }}</button>
               </div>
             </div>
           </div>
@@ -136,19 +183,19 @@
           <div class="tool-actions" v-if="isReviewType && !currentDecision && !showRejectInput">
             <button class="action-btn reject" @click="showRejectInput = true">
               <el-icon :size="18"><Close /></el-icon>
-              <span>拒绝</span>
+              <span>{{ t('chat.message.mcp.reject') }}</span>
             </button>
             <button class="action-btn edit" @click="handleEditAndApprove">
               <el-icon :size="18"><Edit /></el-icon>
-              <span>编辑并批准</span>
+              <span>{{ t('chat.message.mcp.editAndApprove') }}</span>
             </button>
             <button class="action-btn approve" @click="handleApprove">
               <el-icon :size="18"><Select /></el-icon>
-              <span>批准</span>
+              <span>{{ t('chat.message.mcp.approve') }}</span>
             </button>
           </div>
 
-          <button class="sheet-cancel" @click="handleClose">关闭</button>
+          <button class="sheet-cancel" @click="handleClose">{{ t('common.action.close') }}</button>
         </div>
       </div>
     </Transition>
@@ -157,14 +204,18 @@
 
 <script setup lang="ts">
 import { computed, ref, watch, reactive } from 'vue'
+import { useI18n } from 'vue-i18n'
 import type { Message, SubMessage, McpToolContent, ReviewToolContent, SecurityReviewContent, ToolDecision, MultimodalMedia } from '@/api/types'
 import { useChatInteractionStore } from '@/stores/chatInteractionStore'
 import { useChatSessionStore } from '@/stores/chatSessionStore'
 import { useMcpStore } from '@/stores/mcpStore'
+import { useTaskSubSteps, useTaskDuration, collectSecurityReviewMap, collectReviewToolMap } from '@/composables/useTaskSubSteps'
 import { unpackMcpToolCall } from '@/utils/mcpToolUnpack'
+import { getToolVisualState } from '@/utils/toolVisualState'
 import { resolveFileUrl } from '@/services/electronUrl'
 import { ElMessage } from 'element-plus'
-import { Warning, Loading, CircleClose, CircleCheck, Close, Edit, Select } from '@element-plus/icons-vue'
+import { Warning, Loading, CircleClose, CircleCheck, Close, Edit, Select, ArrowUp, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
+import MobileTaskSubAgentPanel from '../task/MobileTaskSubAgentPanel.vue'
 
 interface SchemaProperty {
   type?: string
@@ -176,6 +227,8 @@ interface SchemaProperty {
 const props = defineProps<{
   visible: boolean
   parentMessageId: string | null
+  /** 直接传入父消息（子代理面板等虚拟消息场景），优先于 parentMessageId */
+  parentMessage?: Message | null
   initialSubMessageId?: string
   mode: 'review_all' | 'single'
 }>()
@@ -193,7 +246,22 @@ const showRejectInput = ref(false)
 const rejectReason = ref('')
 const editForms = reactive<Record<string, any>>({})
 
+const { t } = useI18n()
+
+// --- 长参数 / 长结果的折叠与展开 ---
+/** 超过该字符数或行数即视为长文本，默认限高展示 */
+const LONG_TEXT_MAX_CHARS = 300
+const LONG_TEXT_MAX_LINES = 8
+
+const expandedArgs = reactive<Record<string, boolean>>({})
+const isResultExpanded = ref(false)
+
+function isLongText(text: string): boolean {
+  return text.length > LONG_TEXT_MAX_CHARS || text.split('\n').length > LONG_TEXT_MAX_LINES
+}
+
 const parentMessage = computed<Message | null>(() => {
+  if (props.parentMessage) return props.parentMessage
   if (!props.parentMessageId) return null
   return sessionStore.currentChatMessages.find((m: Message) => m.id === props.parentMessageId) || null
 })
@@ -219,7 +287,7 @@ const currentTool = computed((): McpToolContent | ReviewToolContent | null => {
 })
 
 const currentUnpacked = computed(() => {
-  if (!currentTool.value) return { displayName: 'Tool', effectiveName: 'Tool', isMcpWrapped: false, effectiveArgs: {} as Record<string, unknown>, serverName: undefined as string | undefined }
+  if (!currentTool.value) return { displayName: 'Tool', effectiveName: 'Tool', isMcpWrapped: false, isTailTool: false, isWrapped: false, effectiveArgs: {} as Record<string, unknown>, serverName: undefined as string | undefined }
   return unpackMcpToolCall(currentTool.value)
 })
 
@@ -227,6 +295,35 @@ const mcpTool = computed((): McpToolContent | null => {
   if (activeMsg.value?.type !== 'McpTool') return null
   return currentTool.value as McpToolContent
 })
+
+const isResultLong = computed(() => isLongText(mcpTool.value?.result || ''))
+
+// --- 子 Agent（task 工具）追踪步骤 ---
+/** 当前工具为 task 时的 tool_call_id（兼容拆包后的内层工具名） */
+const taskToolCallId = computed<string | null>(() => {
+  const content = mcpTool.value
+  if (!content) return null
+  if (content.name === 'task' || currentUnpacked.value.effectiveName === 'task') {
+    return content.tool_call_id || null
+  }
+  return null
+})
+
+const { steps: taskSubSteps, isLoading: taskSubStepsLoading } = useTaskSubSteps(
+  parentMessage,
+  taskToolCallId,
+  computed(() => props.visible),
+)
+
+const { durationText: taskDurationText } = useTaskDuration(
+  taskSubSteps,
+  computed(() => activeMsg.value?.status === 'generating'),
+)
+
+const securityReviewMap = computed(() => collectSecurityReviewMap(parentMessage.value))
+const reviewToolMap = computed(() => collectReviewToolMap(parentMessage.value))
+
+const subagentExpanded = ref(true)
 
 /** 多模态媒体展示 url（后端已在 media.url 填充下载路径） */
 function mcpMediaUrl(m: MultimodalMedia | null | undefined): string {
@@ -237,7 +334,7 @@ function mcpMediaUrl(m: MultimodalMedia | null | undefined): string {
 const currentArgs = computed(() => {
   if (!currentTool.value) return null
   const unpacked = currentUnpacked.value
-  if (unpacked.isMcpWrapped) {
+  if (unpacked.isWrapped) {
     return unpacked.effectiveArgs as Record<string, unknown>
   }
   const args = (currentTool.value as any).arguments
@@ -284,7 +381,10 @@ const currentDecision = computed(() => {
 })
 
 const isReviewType = computed(() => activeMsg.value?.type === 'ReviewTool')
-const isGenerating = computed(() => activeMsg.value?.status === 'generating')
+/** 工具气泡统一视觉状态（生成中 / 错误 / 已中断 / 成功） */
+const toolVisualState = computed(() =>
+  activeMsg.value ? getToolVisualState(activeMsg.value) : 'success',
+)
 
 const securityReview = computed((): SecurityReviewContent | null => {
   if (!parentMessage.value || !activeMsg.value) return null
@@ -306,6 +406,7 @@ watch(() => props.visible, (v) => {
     activeTabId.value = props.initialSubMessageId || toolMessages.value[0].id
     showRejectInput.value = false
     rejectReason.value = ''
+    resetExpandedState()
     initEditForms()
   }
 })
@@ -313,8 +414,14 @@ watch(() => props.visible, (v) => {
 watch(activeTabId, () => {
   showRejectInput.value = false
   rejectReason.value = ''
+  resetExpandedState()
   initEditForms()
 })
+
+function resetExpandedState() {
+  for (const key of Object.keys(expandedArgs)) delete expandedArgs[key]
+  isResultExpanded.value = false
+}
 
 function initEditForms() {
   const args = currentArgs.value
@@ -365,9 +472,9 @@ async function handleApprove() {
   if (!activeMsg.value || !props.parentMessageId) return
   try {
     await interactionStore.submitToolReview(props.parentMessageId, activeMsg.value.id, { type: 'approve' })
-    ElMessage.success('已批准')
+    ElMessage.success(t('chat.message.mcp.decisionApprove'))
     handleClose()
-  } catch { ElMessage.error('操作失败') }
+  } catch { ElMessage.error(t('common.error.operationFailed')) }
 }
 
 async function confirmReject() {
@@ -378,9 +485,9 @@ async function confirmReject() {
   }
   try {
     await interactionStore.submitToolReview(props.parentMessageId, activeMsg.value.id, decision)
-    ElMessage.success('已拒绝')
+    ElMessage.success(t('chat.message.mcp.decisionReject'))
     handleClose()
-  } catch { ElMessage.error('操作失败') }
+  } catch { ElMessage.error(t('common.error.operationFailed')) }
 }
 
 async function handleEditAndApprove() {
@@ -402,9 +509,9 @@ async function handleEditAndApprove() {
   }
   try {
     await interactionStore.submitToolReview(props.parentMessageId, activeMsg.value.id, decision)
-    ElMessage.success('已编辑并批准')
+    ElMessage.success(t('chat.message.mcp.decisionEdit'))
     handleClose()
-  } catch { ElMessage.error('操作失败') }
+  } catch { ElMessage.error(t('common.error.operationFailed')) }
 }
 </script>
 
@@ -481,6 +588,27 @@ async function handleEditAndApprove() {
   text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px;
 }
 
+/* 子 Agent 追踪步骤 */
+.subagent-section {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--el-fill-color-blank);
+}
+
+.subagent-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 0; border: none; background: transparent;
+  font-size: 13px; color: var(--el-text-color-regular); text-align: left;
+}
+
+.subagent-title { flex: 1; min-width: 0; }
+
+.subagent-count {
+  font-size: 11px; color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light); border-radius: 4px; padding: 1px 6px;
+}
+
 /* Editable form */
 .args-form { display: flex; flex-direction: column; gap: 10px; }
 
@@ -536,14 +664,26 @@ async function handleEditAndApprove() {
   font-size: 13px; color: var(--el-text-color-primary); margin: 0;
   white-space: pre-wrap; word-break: break-word;
   font-family: 'SF Mono', Monaco, Menlo, monospace; background: transparent;
+  max-height: 160px; overflow-y: auto;
 }
 
-.arg-val.inline { font-family: inherit; }
+.arg-val.is-expanded { max-height: none; }
+
+.arg-val.inline { font-family: inherit; max-height: none; overflow: visible; }
+
+.expand-toggle {
+  display: inline-flex; align-items: center; gap: 2px;
+  margin-top: 6px; padding: 4px 8px;
+  font-size: 12px; color: var(--el-color-primary);
+  background: transparent; border: none; cursor: pointer;
+}
 
 .result-box {
   padding: 10px 12px; background: var(--el-fill-color-light); border-radius: 8px;
   font-size: 13px; max-height: 200px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
 }
+
+.result-box.is-expanded { max-height: none; }
 
 .result-box.is-error {
   background: var(--el-color-danger-light-9); color: var(--el-color-danger);

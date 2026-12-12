@@ -5,6 +5,7 @@
       :current-chat="currentChat"
       @toggle-drawer="$emit('toggle-drawer')"
       @open-settings="handleOpenSettings"
+      @return-to-group="handleReturnToGroup"
     />
 
     <div class="mobile-messages" v-if="currentChat">
@@ -19,9 +20,17 @@
             @suggestion-click="handleSuggestionClick"
             @switch-branch="handleSwitchBranch"
             @open-tool-dialog="handleOpenToolDialog"
+            @view-logs="handleViewLogs"
+            @duplicate-upto="handleDuplicateUpTo"
           />
         </div>
       </el-scrollbar>
+
+      <MobileChatNavigator
+        :messages="currentChatMessages"
+        :active-message-id="currentVisibleMessageId"
+        @jump="handleJumpToMessage"
+      />
     </div>
 
     <div class="mobile-empty" v-else>
@@ -35,7 +44,7 @@
     <div class="mobile-input-area" v-if="currentChat">
       <div v-if="isPendingReview" class="pending-review-bar" @click="handleOpenReviewFromInput">
         <el-icon :size="18"><Warning /></el-icon>
-        <span>有 {{ pendingReviewSubMessages.length }} 项待审核，点击处理</span>
+        <span>{{ t('chat.message.pendingActions', { count: pendingReviewSubMessages.length }) }}</span>
         <el-icon :size="14"><ArrowRight /></el-icon>
       </div>
 
@@ -61,11 +70,13 @@
         :current-chat="currentChat"
         :messages="currentChatMessages"
         :estimated-tokens="estimatedTokens"
-        @trigger-file-upload="handleTriggerFileUpload"
+        @open-settings="handleOpenSettings"
         @open-resource-selector="resourceSelectorVisible = true"
         @toggle-mcp-tool="handleToggleMcpTool"
         @toggle-web-search="handleToggleWebSearch"
         @jump-to-message="handleJumpToMessage"
+        @open-version-history="versionHistoryVisible = true"
+        @imported="handleImported"
       />
 
       <ChatInputBox
@@ -114,6 +125,19 @@
       @append-resources="handleAppendResources"
       @mount-knowledge-base="handleMountKnowledgeBase"
     />
+
+    <VersionHistoryDrawer
+      v-model:visible="versionHistoryVisible"
+      :chat-id="currentChat?.id ?? null"
+      :messages="currentChatMessages"
+      @refreshed="handleVersionHistoryRefreshed"
+    />
+
+    <LogViewerDialog
+      v-model:visible="logViewerVisible"
+      :message-id="logViewerMessageId"
+      :chat-id="currentChat?.id ?? null"
+    />
   </div>
 </template>
 
@@ -131,6 +155,7 @@ import { ElScrollbar, ElMessage } from 'element-plus'
 import type { Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ChatHeader from './ChatHeader.vue'
+import MobileChatNavigator from './MobileChatNavigator.vue'
 import MessageItem from '@/mobile/components/chat/MessageItem.vue'
 import ChatToolbar from '@/mobile/components/chat/ChatToolbar.vue'
 import AttachmentPreview from '@/mobile/components/chat/AttachmentPreview.vue'
@@ -138,6 +163,8 @@ import ChatInputBox from '@/mobile/components/chat/ChatInputBox.vue'
 import ChatSettingsDrawer from './ChatSettingsDrawer.vue'
 import MobileChatAgentSettingsDrawer from './MobileChatAgentSettingsDrawer.vue'
 import MobileToolDialog from './dialogs/MobileToolDialog.vue'
+import VersionHistoryDrawer from '@/components/chat/dialogs/VersionHistoryDrawer.vue'
+import LogViewerDialog from '@/components/chat/dialogs/LogViewerDialog.vue'
 import MobileAskUserDialog from './dialogs/MobileAskUserDialog.vue'
 import ResourceSelectorDialog from './dialogs/ResourceSelectorDialog.vue'
 
@@ -148,6 +175,8 @@ import { useProviderStore } from '@/stores/providerStore'
 import { useChatInput } from '@/composables/useChatInput'
 import { useTokenEstimator } from '@/composables/useTokenEstimator'
 import { uploadFile } from '@/api/fileService'
+import { duplicateChat } from '@/api/chatService'
+import { useRouter } from 'vue-router'
 import type { AIModel, ChatUpdate, Resource, SubMessageCreate, Message, SubMessage } from '@/api/types'
 
 interface GroupedModels {
@@ -160,6 +189,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const router = useRouter()
 const chatListStore = useChatListStore()
 const chatSessionStore = useChatSessionStore()
 const chatInteractionStore = useChatInteractionStore()
@@ -189,6 +219,15 @@ const settingsDrawerVisible = ref(false)
 const agentSettingsDrawerVisible = ref(false)
 const resourceSelectorVisible = ref(false)
 const userHasScrolledUp = ref(false)
+
+/** 版本历史抽屉 / 请求日志弹窗 */
+const versionHistoryVisible = ref(false)
+const logViewerVisible = ref(false)
+const logViewerMessageId = ref<string | null>(null)
+
+/** 会话导航：当前视口顶部的用户消息 ID */
+const currentVisibleMessageId = ref<string | null>(null)
+let scrollRafId: number | null = null
 
 const toolDialogVisible = ref(false)
 const toolDialogMessageId = ref<string | null>(null)
@@ -258,6 +297,10 @@ onUnmounted(() => {
     if (vvScrollHandler) window.visualViewport.removeEventListener('scroll', vvScrollHandler)
   }
   if (winResizeHandler) window.removeEventListener('resize', winResizeHandler)
+  if (scrollRafId !== null) {
+    cancelAnimationFrame(scrollRafId)
+    scrollRafId = null
+  }
 })
 
 const handleSendMessage = async () => {
@@ -310,6 +353,51 @@ const handleSwitchBranch = async (targetId: string) => {
   }
 }
 
+/** 查看该消息对应的请求日志 */
+function handleViewLogs(messageId: string) {
+  logViewerMessageId.value = messageId
+  logViewerVisible.value = true
+}
+
+/** 以该消息为终点分叉出新的会话 */
+async function handleDuplicateUpTo(messageId: string) {
+  const chatId = currentChat.value?.id
+  if (!chatId || isGenerating.value) return
+  try {
+    const newChat = await duplicateChat(chatId, { up_to_message_id: messageId })
+    if (!chatListStore.chatList.some(c => c.id === newChat.id)) {
+      chatListStore.chatList.push(newChat)
+    }
+    await chatSessionStore.selectChat(newChat.id)
+    router.push(`/chat/${newChat.id}`)
+    ElMessage.success(t('common.msg.duplicateSuccess'))
+  } catch (error) {
+    console.error('Duplicate chat failed:', error)
+    ElMessage.error(t('common.error.operationFailed'))
+  }
+}
+
+/** 从群内打开的成员会话：返回来源群 */
+async function handleReturnToGroup() {
+  const groupId = chatSessionStore.lastGroupId
+  if (!groupId) return
+  await chatSessionStore.selectChat(groupId)
+  router.push(`/chat/${groupId}`)
+}
+
+/** 导入会话后刷新列表并跳到新会话 */
+async function handleImported(chatId: string) {
+  await chatListStore.initializeList()
+  await chatSessionStore.selectChat(chatId)
+  router.push(`/chat/${chatId}`)
+}
+
+/** 版本回滚后重新拉取当前会话消息（快照列表来自消息子项） */
+async function handleVersionHistoryRefreshed() {
+  const chatId = currentChat.value?.id
+  if (chatId) await chatSessionStore.selectChat(chatId, true)
+}
+
 const handleOpenToolDialog = (message: Message, subMessageId: string, mode: 'review_all' | 'single') => {
   const sub = message.sub_messages.find(sm => sm.id === subMessageId)
   if (sub && sub.type === 'AskUser') {
@@ -334,8 +422,7 @@ const pendingReviewSubMessages = computed(() => {
 
 const isPendingReview = computed(() => pendingReviewSubMessages.value.length > 0)
 
-function handleOpenReviewFromInput() {
-  if (pendingReviewSubMessages.value.length > 0) {
+function handleOpenReviewFromInput() {  if (pendingReviewSubMessages.value.length > 0) {
     const first = pendingReviewSubMessages.value[0]
     const parentMsg = currentChatMessages.value.find(m => m.id === first.messageId)
     if (parentMsg) {
@@ -369,7 +456,7 @@ async function handleFileUploads(files: FileList) {
       addUploadedFile(fileInfo)
     } catch (error) {
       console.error(`Failed to upload file ${file.name}:`, error)
-      ElMessage.error(`文件 ${file.name} 上传失败`)
+      ElMessage.error(t('chat.attachment.fileUploadFailed', { name: file.name }))
     }
   }
 }
@@ -403,7 +490,7 @@ async function handleMountKnowledgeBase(resources: Resource[]) {
     await chatListStore.updateChatSettings(currentChat.value.id, {
       resource_prompt_list: updatedList
     })
-    ElMessage.success(`已启用知识库: ${resources.map(r => r.name).join(', ')}`)
+    ElMessage.success(t('chat.attachment.kbEnabled', { names: resources.map(r => r.name).join(', ') }))
   }
 }
 
@@ -415,7 +502,7 @@ async function handleRemoveKnowledgeBase(resourceId: string) {
   await chatListStore.updateChatSettings(currentChat.value.id, {
     resource_prompt_list: updatedList.length > 0 ? updatedList : null
   })
-  ElMessage.success('已停用知识库')
+  ElMessage.success(t('chat.attachment.kbDisabled'))
 }
 
 async function handleToggleMcpTool(mcpId: string) {
@@ -441,11 +528,11 @@ async function handleToggleWebSearch() {
   }
   await chatListStore.updateChatSettings(currentChat.value.id, { web_search_mode: nextMode })
   if (nextMode === 'direct_read') {
-    ElMessage.success('联网搜索：直接读取')
+    ElMessage.success(t('chat.toolbar.webSearchDirectRead'))
   } else if (nextMode === 'search_and_read') {
-    ElMessage.success('联网搜索：搜索并读取')
+    ElMessage.success(t('chat.toolbar.webSearchSearchAndRead'))
   } else {
-    ElMessage.info('联网搜索已关闭')
+    ElMessage.info(t('chat.toolbar.webSearchOff'))
   }
 }
 
@@ -475,6 +562,31 @@ const handleScroll = ({ scrollTop }: { scrollTop: number }) => {
   const el = scrollbarRef.value?.wrapRef
   if (!el) return
   userHasScrolledUp.value = el.scrollHeight - el.clientHeight - scrollTop > 20
+  if (scrollRafId === null) {
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null
+      updateActiveUserMessage()
+    })
+  }
+}
+
+/** 会话导航：以容器 30% 高度为基准线，取基准线之上最后一条用户消息作为当前定位 */
+function updateActiveUserMessage() {
+  const wrap = scrollbarRef.value?.wrapRef
+  if (!wrap) return
+  const threshold = wrap.getBoundingClientRect().top + wrap.clientHeight * 0.3
+  let activeId: string | null = null
+  for (const msg of currentChatMessages.value) {
+    if (msg.role !== 'user') continue
+    const el = document.getElementById(`msg-${msg.id}`)
+    if (!el) continue
+    if (el.getBoundingClientRect().top <= threshold) {
+      activeId = msg.id
+    } else {
+      break
+    }
+  }
+  currentVisibleMessageId.value = activeId
 }
 
 function handleJumpToMessage(messageId: string) {
@@ -491,6 +603,13 @@ function handleJumpToMessage(messageId: string) {
     }, 2000)
   }
 }
+
+watch(
+  () => currentChatId.value,
+  () => {
+    currentVisibleMessageId.value = null
+  },
+)
 
 watch(
   () => currentChatMessages.value,
@@ -520,6 +639,7 @@ watch(
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  position: relative;
 }
 
 .message-scrollbar {

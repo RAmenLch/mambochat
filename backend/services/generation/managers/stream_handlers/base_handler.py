@@ -30,6 +30,8 @@ class StreamContext:
     created_stream_ids: Set[str]
     pending_hitl_tool_calls: list
     should_interrupt: bool = False
+    # 轮次正常收尾标记（如 suggest 输出完毕）：停止消费后续事件，但不算中断
+    should_finish_round: bool = False
     last_finish_reason: Optional[str] = None
 
     # 新增：subagent_event 相关追踪字段
@@ -55,3 +57,11 @@ class BaseStreamHandler(ABC):
         """
         if False:
             yield
+
+    def finalize_instructions(self) -> List[BaseInstruction]:
+        """生成正常收尾时，Handler 需要补发的指令（默认无）。
+
+        用于关闭那些「事件流已结束但自身仍未闭合」的追踪记录，
+        例如子代理仍在生成中的工具调用步骤。
+        """
+        return []

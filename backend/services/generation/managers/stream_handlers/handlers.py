@@ -5,7 +5,10 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from backend.models.base_model import generate_uuid
 from backend.schemas import enums as schemas_enums
-from backend.schemas.message import ErrorContent, ReviewToolContent, AskUserContent, TaskSubStepContent, SecurityReviewContent, SubMessageConfig
+from backend.schemas.message import (
+    ErrorContent, ReviewToolContent, AskUserContent, TaskSubStepContent,
+    SecurityReviewContent, SubMessageConfig,
+)
 from backend.services.generation.core.instructions import (
     BaseInstruction, CreateSubMessage, AppendToSubMessage,
     UpdateSubMessageConfig, UpdateSubMessageStatus, UpdateSubMessageContent,
@@ -13,6 +16,12 @@ from backend.services.generation.core.instructions import (
 )
 from backend.services.generation.managers.stream_handlers.base_handler import BaseStreamHandler, StreamContext
 from backend.services.generation.managers.stream_handlers.finish_reason_monitor_handler import FinishReasonMonitorHandler
+from backend.services.generation.tools.media_utils import (
+    build_media_summary, persist_media_blocks, pick_media_path,
+)
+from backend.services.generation.worker.decode import (
+    content_blocks_to_text, split_tool_message_content,
+)
 
 
 class HitlHandler(BaseStreamHandler):
@@ -317,6 +326,15 @@ class SubAgentEventHandler(BaseStreamHandler):
         "security_review_failed",
     })
 
+    def __init__(self) -> None:
+        # 子代理内部工具调用的目标路径提示，key=sub_tool_call_id
+        # 仅保存 file_path/path 字符串（不保存完整参数，write 等工具的正文可能很大），
+        # 用于给工具结果里的媒体文件派生可读文件名（tool_call 与 tool_result 可能跨事件）
+        self._sub_tool_paths: Dict[str, str] = {}
+        # 尚未拿到结果的工具调用步骤：sub_tool_call_id -> tool_call 步骤的 sub_message_id
+        # 用于在 tool_result 到达时把该步骤从 GENERATING 闭合为 COMPLETED / FAILED
+        self._pending_step_map: Dict[str, str] = {}
+
     async def handle(self, context: StreamContext) -> AsyncGenerator[BaseInstruction, None]:
         if context.mode != "subagent_event":
             return
@@ -384,9 +402,13 @@ class SubAgentEventHandler(BaseStreamHandler):
                     instructions.append(self._make_create(step.to_json_string(), idx, tool_call_id,
                                                           config_extra={"is_minimal": True}))
 
-                # 文本正文
-                text = msg.content
-                if isinstance(text, str) and text.strip():
+                # 文本正文（content 可能是纯字符串或内容块列表，统一取文本块）
+                text = (
+                    msg.content
+                    if isinstance(msg.content, str)
+                    else content_blocks_to_text(msg.content)
+                )
+                if text.strip():
                     idx += 1
                     step = TaskSubStepContent(
                         tool_call_id=tool_call_id,
@@ -402,24 +424,59 @@ class SubAgentEventHandler(BaseStreamHandler):
                     idx += 1
                     name = tc.get("name", "")
                     args = tc.get("args", {})
+                    args_dict = args if isinstance(args, dict) else {}
+                    tc_id = tc.get("id")
+                    if tc_id:
+                        path_hint = pick_media_path(args_dict)
+                        if path_hint:
+                            self._sub_tool_paths[tc_id] = path_hint
                     step = TaskSubStepContent(
                         tool_call_id=tool_call_id,
                         subagent_type=subagent_type,
                         display_type="tool_call",
                         content="",
                         tool_name=name,
-                        tool_args=args if isinstance(args, dict) else {},
+                        tool_args=args_dict,
                         step_order=idx,
-                        sub_tool_call_id=tc.get("id"),
+                        sub_tool_call_id=tc_id,
                     )
-                    instructions.append(self._make_create(step.to_json_string(), idx, tool_call_id))
+                    # 能配对到 tool_result 的调用以 GENERATING 创建，结果到达时再闭合；
+                    # 无法配对（无 tc_id / 重复事件）保持 COMPLETED，避免永久转圈
+                    can_track = bool(tc_id) and tc_id not in self._pending_step_map
+                    create_inst = self._make_create(
+                        step.to_json_string(), idx, tool_call_id,
+                        status=(
+                            schemas_enums.MessageStatus.GENERATING
+                            if can_track else schemas_enums.MessageStatus.COMPLETED
+                        ),
+                    )
+                    if can_track:
+                        self._pending_step_map[tc_id] = create_inst.sub_message_id
+                    instructions.append(create_inst)
 
         if "tools" in chunk:
             for msg in chunk["tools"].get("messages", []):
                 if not isinstance(msg, ToolMessage):
                     continue
                 idx += 1
-                result_text = str(msg.content) if msg.content else ""
+                sub_tool_call_id = getattr(msg, "tool_call_id", None)
+                is_error = getattr(msg, "status", None) == "error"
+                # 多模态工具结果（如 read 读取图片）：文本与媒体块分开处理，
+                # 媒体块落盘为 File 记录并写入 media 引用，供前端气泡/弹窗展示。
+                # 落盘/命名/摘要复用主代理同一套实现（media_utils），保证两处表现一致
+                result_text, media_blocks = split_tool_message_content(msg.content)
+                # 文件名优先取工具调用参数（与主代理一致），
+                # 缺失时回退到 read 结果自带的 read_file_path（VirtualPath，路径在 value）
+                path_value = self._sub_tool_paths.get(sub_tool_call_id or "") or (
+                    (getattr(msg, "additional_kwargs", None) or {}).get("read_file_path")
+                )
+                media_refs, save_instructions = persist_media_blocks(media_blocks, path_value)
+                if not result_text and media_refs:
+                    result_text = build_media_summary(media_refs)
+                elif not result_text and not media_refs and isinstance(msg.content, list):
+                    # 降级：预上传引用块无法还原（暂存被淘汰/进程重启）时保留原始内容，
+                    # 避免整条工具结果显示为空
+                    result_text = str(msg.content)
                 step = TaskSubStepContent(
                     tool_call_id=tool_call_id,
                     subagent_type=subagent_type,
@@ -427,9 +484,30 @@ class SubAgentEventHandler(BaseStreamHandler):
                     content=result_text,
                     tool_name=msg.name or "",
                     step_order=idx,
-                    sub_tool_call_id=getattr(msg, "tool_call_id", None),
+                    sub_tool_call_id=sub_tool_call_id,
+                    is_error=is_error,
+                    media=media_refs or None,
                 )
-                instructions.append(self._make_create(step.to_json_string(), idx, tool_call_id))
+                instructions.extend(save_instructions)
+                instructions.append(self._make_create(
+                    step.to_json_string(), idx, tool_call_id,
+                    status=(
+                        schemas_enums.MessageStatus.FAILED
+                        if is_error else schemas_enums.MessageStatus.COMPLETED
+                    ),
+                ))
+                target_step_id = (
+                    self._pending_step_map.pop(sub_tool_call_id, None)
+                    if sub_tool_call_id else None
+                )
+                if target_step_id:
+                    instructions.append(UpdateSubMessageStatus(
+                        sub_message_id=target_step_id,
+                        status=(
+                            schemas_enums.MessageStatus.FAILED
+                            if is_error else schemas_enums.MessageStatus.COMPLETED
+                        ),
+                    ))
 
         return instructions, idx
 
@@ -439,6 +517,7 @@ class SubAgentEventHandler(BaseStreamHandler):
         sort_order: int,
         task_group_id: str,
         config_extra: dict | None = None,
+        status: schemas_enums.MessageStatus = schemas_enums.MessageStatus.COMPLETED,
     ) -> CreateSubMessage:
         config: Dict[str, Any] = {
             "task_group_id": task_group_id,
@@ -450,10 +529,26 @@ class SubAgentEventHandler(BaseStreamHandler):
             sub_message_id=generate_uuid(),
             type=schemas_enums.SubMessageType.TASK_SUBSTEP.value,
             sortOrder=3,
-            status=schemas_enums.MessageStatus.COMPLETED,
+            status=status,
             initial_content=content,
             config=config,
         )
+
+    def finalize_instructions(self) -> List[BaseInstruction]:
+        """收尾：把仍未拿到结果的工具调用步骤标记为失败。
+
+        子代理异常退出时不会再有 tool_result 事件，若不收口，前端气泡会永久转圈。
+        用户中断路径由 FailSubMessagesByMessage 统一处理，不依赖这里。
+        """
+        instructions: List[BaseInstruction] = [
+            UpdateSubMessageStatus(
+                sub_message_id=sub_id,
+                status=schemas_enums.MessageStatus.FAILED,
+            )
+            for sub_id in self._pending_step_map.values()
+        ]
+        self._pending_step_map.clear()
+        return instructions
 
 
 class SecurityReviewHandler(BaseStreamHandler):

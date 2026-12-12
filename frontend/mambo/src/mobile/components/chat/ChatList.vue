@@ -4,6 +4,14 @@
     <div class="list-header">
       <span class="list-title">{{ $t('chat.sidebar.title') }}</span>
       <div class="header-actions">
+        <button
+          class="icon-btn"
+          :class="{ active: isAgentFiltering }"
+          @click="agentFilterSheetVisible = true"
+          :aria-label="$t('chat.sidebar.filterByAgent')"
+        >
+          <el-icon :size="18"><Filter /></el-icon>
+        </button>
         <button class="icon-btn" @click="toggleSortMode" :aria-label="isManualSort ? $t('chat.sidebar.sortByTime') : $t('chat.sidebar.sortManual')">
           <el-icon :size="18"><Sort /></el-icon>
         </button>
@@ -15,25 +23,28 @@
 
     <div class="tree-container">
       <ExplorerTree
-        ref="treeRef"
         :data="treeData"
         :current-id="currentChatId"
         :is-loading="isChatListLoading"
         :loading-folder-ids="loadingFolders"
         folder-item-type="folder"
-        :custom-allow-drop="customAllowDrop"
         class="chat-tree"
         @node-click="handleNodeClick"
         @node-expand="handleNodeExpand"
       >
         <template #item-icon="{ data }">
-          <el-icon :size="18">
-            <Folder v-if="data.itemType === 'folder'" />
+          <el-icon :size="18" :color="data.itemType === 'folder' && data.folderType === 'group' ? 'var(--el-color-primary)' : undefined">
+            <UserFilled v-if="data.itemType === 'folder' && data.folderType === 'group'" />
+            <Folder v-else-if="data.itemType === 'folder'" />
             <ChatDotRound v-else />
           </el-icon>
         </template>
 
         <template #item-suffix="{ data }">
+          <ChatStatusBadge
+            v-if="data.itemType === 'chat' && !data.memberAlias"
+            :status="chatListStore.chatStatusMap[data.id]"
+          />
           <div class="node-actions" @click.stop="openContextMenu(data)">
             <el-icon :size="16"><MoreFilled /></el-icon>
           </div>
@@ -51,11 +62,15 @@
           <div v-if="showFabMenu" class="fab-menu">
             <button class="fab-menu-btn" @click="handleNewAgent(); showFabMenu = false">
               <el-icon :size="18"><Service /></el-icon>
-              <span>新建 Agent</span>
+              <span>{{ $t('agent.tree.newAgent') }}</span>
             </button>
             <button class="fab-menu-btn" @click="handleNewChat(null); showFabMenu = false">
               <el-icon :size="18"><ChatDotRound /></el-icon>
-              <span>新建聊天</span>
+              <span>{{ $t('chat.sidebar.newChat') }}</span>
+            </button>
+            <button class="fab-menu-btn" @click="handleNewGroup(null); showFabMenu = false">
+              <el-icon :size="18"><UserFilled /></el-icon>
+              <span>{{ $t('groupChat.menu.newGroup') }}</span>
             </button>
           </div>
         </Transition>
@@ -68,6 +83,34 @@
         </button>
       </div>
     </div>
+
+    <!-- Agent 筛选 Sheet -->
+    <Teleport to="body">
+      <Transition name="sheet">
+        <div v-if="agentFilterSheetVisible" class="sheet-overlay agent-filter-overlay" @click="agentFilterSheetVisible = false">
+          <div class="sheet-panel" @click.stop>
+            <div class="sheet-handle"></div>
+            <div class="sheet-panel-title">{{ $t('chat.sidebar.filterByAgent') }}</div>
+            <div class="sheet-items agent-filter-items">
+              <button
+                v-for="option in agentFilterOptions"
+                :key="option.value"
+                class="sheet-item"
+                :class="{ active: agentFilter === option.value }"
+                @click="selectAgentFilter(option.value)"
+              >
+                <AgentAvatar v-if="option.avatar !== undefined" :size="20" :name="option.label" :src="option.avatar" />
+                <el-icon v-else :size="20"><component :is="option.icon" /></el-icon>
+                <span class="agent-filter-label">{{ option.label }}</span>
+                <el-icon v-if="agentFilter === option.value" :size="16" class="agent-filter-check">
+                  <Check />
+                </el-icon>
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- Context Menu Sheet -->
     <Teleport to="body">
@@ -117,6 +160,10 @@
                   <el-icon :size="20"><FolderAdd /></el-icon>
                   <span>{{ $t('chat.sidebar.newFolder') }}</span>
                 </button>
+                <button class="sheet-item" @click="handleNewGroup(selectedContextItem.id)">
+                  <el-icon :size="20"><UserFilled /></el-icon>
+                  <span>{{ $t('groupChat.menu.newGroup') }}</span>
+                </button>
                 <div class="sheet-divider"></div>
               </template>
 
@@ -158,6 +205,12 @@
       :root-id="searchRootId"
       @select-result="handleSearchResultSelect"
     />
+
+    <GroupChatCreateDialog
+      v-model:visible="groupDialogVisible"
+      :parent-id="groupDialogParentId"
+      @created="onGroupCreated"
+    />
   </div>
 </template>
 
@@ -182,8 +235,12 @@ import {
   Fold,
   Sort,
   Service,
+  UserFilled,
+  Filter,
+  Check,
+  Files,
+  QuestionFilled,
 } from '@element-plus/icons-vue'
-import type { AllowDropType } from 'element-plus/es/components/tree/src/tree.type'
 /** Element Plus Tree 内部节点结构（避免依赖内部路径） */
 interface ElTreeNode {
   data: Record<string, any>
@@ -192,13 +249,28 @@ interface ElTreeNode {
   childNodes: ElTreeNode[]
 }
 import ExplorerTree from '@/components/common/ExplorerTree.vue'
+import AgentAvatar from '@/components/common/AgentAvatar.vue'
+import ChatStatusBadge from '@/components/chat/ChatStatusBadge.vue'
 import EntityFormDialog from '@/components/common/EntityFormDialog.vue'
 import MoveTargetDialog from './dialogs/MoveTargetDialog.vue'
 import SearchDialog from './dialogs/SearchDialog.vue'
+import GroupChatCreateDialog from '@/components/chat/group/GroupChatCreateDialog.vue'
+import type { GroupCreatedResponse } from '@/api/types/groupChatTypes'
 import { useChatListStore } from '@/stores/chatListStore'
 import { useChatSessionStore, LAST_ACTIVE_CHAT_KEY } from '@/stores/chatSessionStore'
 import { useAgentStore } from '@/stores/agentStore' // [新增] 引入 LAST_ACTIVE_CHAT_KEY
 import { buildChatTree } from '@/utils/treeHelper'
+import { useChatReadHeartbeat } from '@/composables/useChatReadHeartbeat'
+import {
+  AGENT_FILTER_ALL,
+  AGENT_FILTER_NORMAL,
+  AGENT_FILTER_UNKNOWN,
+  AGENT_FILTER_STORAGE_KEY,
+  filterChatListByAgent,
+  hasDanglingAgentRef,
+} from '@/utils/agentFilter'
+import { resolveFileUrl } from '@/services/electronUrl'
+import { MASTER_MEMBER_ALIAS } from '@/api/types/groupChatTypes'
 import type { ChatSortMode } from '@/utils/treeHelper'
 import { isDefaultChatName, DEFAULT_CHAT_TITLE_KEY } from '@/utils/chatName'
 import type { BaseTreeItem, ChatNode, MoveRequest } from '@/api/types'
@@ -214,10 +286,12 @@ const route = useRoute() // [新增] 获取 route 实例
 const chatListStore = useChatListStore()
 const chatSessionStore = useChatSessionStore()
 const agentStore = useAgentStore()
-const treeRef = ref<InstanceType<typeof ExplorerTree>>()
 
 const { chatList, isChatListLoading, loadingFolders, loadedFolderIds } = storeToRefs(chatListStore)
 const { currentChatId } = storeToRefs(chatSessionStore)
+
+// 当前打开的会话在生成中/待审核时，周期推进已读水位
+useChatReadHeartbeat()
 
 const showFabMenu = ref(false)
 
@@ -229,19 +303,64 @@ const chatSortMode = ref<ChatSortMode>(
 
 const isManualSort = computed(() => chatSortMode.value === 'manual');
 
-const customAllowDrop = (draggingNode: any, dropNode: any, dropType: AllowDropType): boolean => {
-  if (isManualSort.value) return true;
-  const isDropRoot = !(dropNode.data as BaseTreeItem).parentId;
-  if (!isDropRoot) return true;
-  const isDragFromSub = !!(draggingNode.data as BaseTreeItem).parentId;
-  if (isDragFromSub) return true;
-  return dropType === 'inner';
-};
-
 function toggleSortMode() {
   chatSortMode.value = chatSortMode.value === 'manual' ? 'folder-top-time' : 'manual';
   localStorage.setItem(SORT_MODE_KEY, chatSortMode.value);
 }
+
+// --- 按 Agent 筛选（仅显示层过滤） ---
+interface AgentFilterOption {
+  value: string
+  label: string
+  avatar?: string | null
+  icon?: unknown
+}
+
+const agentFilter = ref<string>(localStorage.getItem(AGENT_FILTER_STORAGE_KEY) || AGENT_FILTER_ALL)
+const agentFilterSheetVisible = ref(false)
+
+const isAgentFiltering = computed(() => agentFilter.value !== AGENT_FILTER_ALL)
+
+const knownAgentIds = computed(() => new Set(agentStore.allAgents.map(a => a.id)))
+
+const getAgentAvatarUrl = (agentId: string): string | null =>
+  resolveFileUrl(agentStore.allAgents.find(a => a.id === agentId)?.agentAvatarUrl) || null
+
+const agentFilterOptions = computed((): AgentFilterOption[] => {
+  const options: AgentFilterOption[] = [
+    { value: AGENT_FILTER_ALL, label: t('chat.sidebar.filterAll'), icon: Files },
+    { value: AGENT_FILTER_NORMAL, label: t('chat.sidebar.filterNormal'), icon: ChatDotRound },
+  ]
+
+  agentStore.allAgents
+    .filter(a => a.itemType === 'agent')
+    .forEach(a => {
+      options.push({ value: a.id, label: a.name, avatar: getAgentAvatarUrl(a.id) })
+    })
+
+  if (hasDanglingAgentRef(chatList.value, knownAgentIds.value)) {
+    options.push({
+      value: AGENT_FILTER_UNKNOWN,
+      label: t('chat.sidebar.filterUnknownAgent'),
+      icon: QuestionFilled,
+    })
+  }
+
+  return options
+})
+
+function selectAgentFilter(value: string) {
+  agentFilter.value = value
+  localStorage.setItem(AGENT_FILTER_STORAGE_KEY, value)
+  agentFilterSheetVisible.value = false
+}
+
+// 当前筛选的 Agent 若已不存在（如被删除），回落到"全部会话"
+watch(agentFilterOptions, opts => {
+  if (opts.length && !opts.some(o => o.value === agentFilter.value)) {
+    selectAgentFilter(AGENT_FILTER_ALL)
+  }
+})
 
 // buildChatTree 已深拷贝数据，此处仅替换显示层副本的 name，不污染 store 真实数据
 const decorateDefaultNames = (nodes: any[]): void => {
@@ -257,7 +376,17 @@ const decorateDefaultNames = (nodes: any[]): void => {
 
 const treeData = computed(
   () => {
-    const tree = buildChatTree(chatList.value, loadedFolderIds.value, chatSortMode.value) as unknown as BaseTreeItem[]
+    // 群保留成员 Master 代表用户本人，不作为可打开的普通子会话出现在会话树中
+    const visibleList = chatList.value.filter(
+      c => !(c.itemType === 'chat' && c.memberAlias === MASTER_MEMBER_ALIAS),
+    )
+    const filteredList = filterChatListByAgent(
+      visibleList,
+      agentFilter.value,
+      knownAgentIds.value,
+      loadedFolderIds.value,
+    )
+    const tree = buildChatTree(filteredList, loadedFolderIds.value, chatSortMode.value) as unknown as BaseTreeItem[]
     decorateDefaultNames(tree)
     return tree
   },
@@ -265,7 +394,10 @@ const treeData = computed(
 
 const folderTreeData = computed(
   () => {
-    const tree = buildChatTree(chatList.value, loadedFolderIds.value) as ChatNode[]
+    const visibleList = chatList.value.filter(
+      c => !(c.itemType === 'chat' && c.memberAlias === MASTER_MEMBER_ALIAS),
+    )
+    const tree = buildChatTree(visibleList, loadedFolderIds.value) as ChatNode[]
     decorateDefaultNames(tree)
     return tree
   },
@@ -276,6 +408,8 @@ const expandedFolderIds = ref<Set<string>>(new Set())
 // Context Menu State
 const contextMenuVisible = ref(false)
 const selectedContextItem = ref<BaseTreeItem | null>(null)
+const groupDialogVisible = ref(false)
+const groupDialogParentId = ref<string | null>(null)
 
 // Dialog State
 const dialogState = { visible: ref(false) }
@@ -301,7 +435,7 @@ onMounted(async () => {
   await router.isReady()
 
   // 1. 尝试从 URL 获取 ID
-  let targetChatId = route.params.id as string
+  let targetChatId = route.params.chatId as string
 
   // 2. 尝试从 URL Path 解析 (兼容性处理)
   if (!targetChatId) {
@@ -330,7 +464,7 @@ onMounted(async () => {
 
 // [新增] 监听路由变化，处理浏览器后退/前进按钮
 watch(
-  () => route.params.id,
+  () => route.params.chatId,
   async (newId) => {
     if (newId && typeof newId === 'string') {
       if (currentChatId.value !== newId) {
@@ -350,7 +484,7 @@ const handleSelectChat = async (chatId: string) => {
   await chatSessionStore.selectChat(chatId)
 
   // 核心修复：如果当前路由不是该 ID，则推入新路由
-  if (route.params.id !== chatId) {
+  if (route.params.chatId !== chatId) {
     router.push(`/chat/${chatId}`)
   }
 }
@@ -371,9 +505,18 @@ const handleExpandFolder = () => {
   contextMenuVisible.value = false
 }
 
+/** 群组父节点：itemType 为 folder，但 folderType 标记为 group */
+const isGroupNode = (data: BaseTreeItem): boolean =>
+  data.itemType === 'folder' &&
+  (data as { folderType?: string | null }).folderType === 'group'
+
 const handleNodeClick = async (data: BaseTreeItem) => {
   if (data.itemType === 'chat') {
     // [修改] 使用统一的选中方法，包含路由跳转
+    await handleSelectChat(data.id)
+    emit('close-drawer')
+  } else if (isGroupNode(data)) {
+    // 群组父节点：进入群页面，而不是当作普通文件夹只做展开/折叠
     await handleSelectChat(data.id)
     emit('close-drawer')
   } else if (data.itemType === 'folder') {
@@ -430,6 +573,20 @@ const handleNewFolder = (parentId: string | null) => {
   ;(dialogProps.value as any).parentId = finalParentId
   dialogState.visible.value = true
   contextMenuVisible.value = false
+}
+
+const handleNewGroup = (parentId: string | null) => {
+  groupDialogParentId.value =
+    parentId ||
+    (selectedContextItem.value?.itemType === 'folder' ? selectedContextItem.value.id : null)
+  groupDialogVisible.value = true
+  contextMenuVisible.value = false
+}
+
+async function onGroupCreated(detail: GroupCreatedResponse) {
+  chatListStore.mergeCreatedGroup(detail)
+  await handleSelectChat(detail.groupId)
+  emit('close-drawer')
 }
 
 const handleNewAgent = async () => {
@@ -593,10 +750,41 @@ const goToSettings = () => {
   background: var(--el-fill-color-light);
 }
 
+.icon-btn.active {
+  color: var(--el-color-primary);
+}
+
+.agent-filter-items {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.sheet-item.active {
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+.agent-filter-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.agent-filter-check {
+  flex-shrink: 0;
+}
+
 .tree-container {
   flex: 1;
   overflow-y: auto;
   padding: 8px 0;
+}
+
+:deep(.node-suffix-wrapper) {
+  gap: 2px;
 }
 
 :deep(.node-actions) {
@@ -728,6 +916,11 @@ const goToSettings = () => {
   display: flex;
   align-items: flex-end;
   justify-content: center;
+}
+
+/* 会话列表位于 el-drawer 内，抽屉的 z-index 由 Element Plus 动态分配（≥2000） */
+.agent-filter-overlay {
+  z-index: 2200;
 }
 
 .sheet-panel {

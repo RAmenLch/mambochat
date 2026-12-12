@@ -17,7 +17,7 @@
     <div class="drawer-content">
       <el-form v-if="chatData" :model="chatSettingsForm" label-position="top">
         <div class="form-section">
-          <div class="form-section-title">基本信息</div>
+          <div class="form-section-title">{{ t('chat.settings.basicInfo') }}</div>
           <el-form-item :label="$t('chat.settings.name')">
             <el-input
               v-model.trim="chatSettingsForm.name"
@@ -49,7 +49,7 @@
         </div>
 
         <div class="form-section">
-          <div class="form-section-title">对话设置</div>
+          <div class="form-section-title">{{ t('chat.settings.sectionTitle') }}</div>
           <el-form-item>
             <template #label>
               <div class="form-item-label-with-action">
@@ -188,6 +188,7 @@ import { getResourceDetails } from '@/api/resourceService'
 import type { Chat, ChatUpdate, AIModel, Resource, LLMParameterDefinition } from '@/api/types'
 import ResourceSelectorDialog from './dialogs/ResourceSelectorDialog.vue'
 import { useModelSelectScroll } from '@/composables/useModelSelectScroll'
+import { isDefaultChatName } from '@/utils/chatName'
 
 interface GroupedModels {
   label: string
@@ -281,7 +282,7 @@ watch(
   () => props.chatData,
   async (newVal) => {
     if (!newVal) return
-    chatSettingsForm.name = newVal.name
+    chatSettingsForm.name = isDefaultChatName(newVal.name) ? t('chat.sidebar.initChatName') : newVal.name
     chatSettingsForm.aiModelId = newVal.aiModelId
     chatSettingsForm.systemPrompt = newVal.systemPrompt
 
@@ -349,7 +350,7 @@ async function handleMountKnowledgeBase(resources: Resource[]) {
     await chatListStore.updateChatSettings(props.chatData.id, {
       resource_prompt_list: updatedList
     })
-    ElMessage.success(`已启用知识库: ${resources.map(r => r.name).join(', ')}`)
+    ElMessage.success(t('chat.attachment.kbEnabled', { names: resources.map(r => r.name).join(', ') }))
   }
 }
 
@@ -381,13 +382,18 @@ function handleSaveSettings() {
 
   const resourcePromptList = [...drawerResourceIds, ...currentKbIds]
 
-  emit('save', {
-    name: chatSettingsForm.name,
+  const payload: ChatUpdate = {
     aiModelId: chatSettingsForm.aiModelId,
     systemPrompt: chatSettingsForm.systemPrompt,
     modelParameters: finalModelParameters,
     resource_prompt_list: resourcePromptList.length > 0 ? resourcePromptList : null,
-  })
+  }
+  // 与 header 一致:输入等于当前显示标题 = 未修改 → 不提交 name,保留后端默认 Key
+  const displayTitle = isDefaultChatName(props.chatData.name) ? t('chat.sidebar.initChatName') : props.chatData.name
+  if (chatSettingsForm.name && chatSettingsForm.name.trim() !== displayTitle) {
+    payload.name = chatSettingsForm.name.trim()
+  }
+  emit('save', payload)
 }
 </script>
 

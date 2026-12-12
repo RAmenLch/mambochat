@@ -18,6 +18,11 @@ class SummarizationConfigSchema(BaseModel):
     keep_type: Literal["fraction", "tokens", "messages"] = Field("messages", description="保留类型")
     keep_value: float = Field(20.0, description="保留数量")
     offload_to_backend: bool = Field(False, description="是否卸载到 Backend")
+    include_reasoning: Optional[bool] = Field(
+        None,
+        description="是否把 reasoning（思维链）计入摘要触发的本地 token 预估。"
+                    "None=按模型自动判定（仅对会把 reasoning 回传 provider 的模型计入，如 DeepSeek）。"
+    )
 
 
 class SecurityReviewConfigSchema(BaseModel):
@@ -87,9 +92,67 @@ class GoalLoopConfigSchema(BaseModel):
         return self
 
 
+class TailToolTaskSchema(BaseModel):
+    """尾部工具调用任务：名称 + 具体使用说明。"""
+    name: str = Field(..., description="任务名（尾部工具调用的 task 取值）")
+    instruction: Optional[str] = Field(None, description="具体使用说明")
+
+
+class TailToolConfigSchema(BaseModel):
+    """通用尾部工具调用配置（TailToolMiddleware）。
+
+    每轮收尾后,用与主调用一致的上下文/参数再调一次模型,让模型调用通用工具
+    ``tail_tool`` 产出若干尾部任务;结果不进正文上下文。
+    """
+    enabled: bool = Field(False, description="是否启用尾部工具调用")
+    fail_mode: Literal["silent", "message"] = Field("silent", description="模型未调用时的行为")
+    fail_message: Optional[str] = Field(None, description="fail_mode='message' 时的失败文案")
+    tasks: Optional[List[TailToolTaskSchema]] = Field(None, description="尾部任务清单")
+    max_rounds: int = Field(1, description="尾部工具执行的最大轮数(阈值);1=单轮。suggest 启用时强制为 1")
+
+
+class ImageGenConfigRefSchema(BaseModel):
+    """生图工具挂载配置（引用 ImageGenConfig 记录）"""
+    enabled: bool = Field(False, description="是否为该 Agent 启用生图工具")
+    configIds: List[str] = Field(
+        default_factory=list,
+        description="引用的生图配置 ID 列表（顺序即优先级，第一个为各工具的默认配置）",
+    )
+    configId: Optional[str] = Field(
+        None, description="【已废弃】旧的单配置字段，仅用于读取兼容；请改用 configIds"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_single_config(cls, data: Any) -> Any:
+        """把历史数据里的单 ``configId`` 归一化进 ``configIds``。"""
+        if not isinstance(data, dict):
+            return data
+        raw_ids = data.get("configIds")
+        ids: List[str] = []
+        for item in list(raw_ids or []) + [data.get("configId")]:
+            text = str(item or "").strip()
+            if text and text not in ids:
+                ids.append(text)
+        data = dict(data)
+        data["configIds"] = ids
+        return data
+
+    @property
+    def config_id_list(self) -> List[str]:
+        """可用的配置 ID 列表（去空、去重、保序）。"""
+        return [str(item).strip() for item in self.configIds if str(item or "").strip()]
+
+
 class MamboAgentParametersSchema(BaseModel):
     """Mambo Agent 专属参数（持久化到 Agent.agentParameters JSON 列）"""
     include_general_purpose: bool = Field(False, description="是否启用通用子代理")
+    max_continue_attempts: int = Field(
+        3,
+        ge=1,
+        le=20,
+        description="task 断点续连的最大链深度（1 次初始执行 + N 次续连）",
+    )
     enable_planning: bool = Field(True, description="是否启用计划中间件")
     enable_memory: bool = Field(False, description="是否启用长期记忆")
     enable_summarization: bool = Field(False, description="是否启用对话摘要")
@@ -100,6 +163,8 @@ class MamboAgentParametersSchema(BaseModel):
     multimodal_describer: Optional[MultimodalDescriberConfigSchema] = Field(None, description="多模态描述配置")
     version_control: Optional[VersionControlConfigSchema] = Field(None, description="版本控制配置")
     goal_loop: Optional[GoalLoopConfigSchema] = Field(None, description="任务循环配置")
+    tail_tool: Optional[TailToolConfigSchema] = Field(None, description="通用尾部工具调用配置")
+    image_gen: Optional[ImageGenConfigRefSchema] = Field(None, description="生图工具配置")
     mcp_direct_tool_threshold: int = Field(15, description="MCP 工具数量阈值：低于此值时直接暴露工具，否则使用 meta-tool 包装模式")
 
 

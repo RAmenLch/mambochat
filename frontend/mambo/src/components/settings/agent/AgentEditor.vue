@@ -22,6 +22,7 @@
               <AvatarUploader
                 :title="$t('agent.avatar')"
                 :avatar-url="resolveFileUrl(form.agentAvatarUrl) ?? null"
+                :name="form.name"
                 :icon="User"
                 :is-loading="isAvatarLoading"
                 @upload="handleUploadAvatar"
@@ -295,7 +296,7 @@
                       @close="handleRemoveSubAgent(subAgent.id)"
                     >
                       <div class="tag-inner">
-                        <el-avatar v-if="!(subAgent as any)._deleted" :size="14" :src="resolveFileUrl(subAgent.agentAvatarUrl) ?? undefined" :icon="User" class="tag-avatar" />
+                        <AgentAvatar v-if="!(subAgent as any)._deleted" :size="14" :name="subAgent.name" :src="resolveFileUrl(subAgent.agentAvatarUrl)" class="tag-avatar" />
                         <el-icon v-else><WarningFilled /></el-icon>
                         <span class="tag-text">{{ subAgent.name }}</span>
                       </div>
@@ -390,6 +391,28 @@
                   </el-tooltip>
                 </template>
                 <el-switch v-model="form.mambo_general_purpose" />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <!-- task 断点续连上限 -->
+          <el-row :gutter="32" class="settings-row">
+            <el-col :span="24">
+              <el-form-item>
+                <template #label>
+                  <span>{{ $t('agent.maxContinueAttempts') }}</span>
+                  <el-tooltip effect="dark" :content="$t('agent.maxContinueAttemptsDesc')" placement="top">
+                    <el-icon class="label-icon"><QuestionFilled /></el-icon>
+                  </el-tooltip>
+                </template>
+                <el-input-number
+                  v-model="form.mambo_max_continue_attempts"
+                  :min="1"
+                  :max="20"
+                  :step="1"
+                  controls-position="right"
+                  style="width: 120px"
+                />
               </el-form-item>
             </el-col>
           </el-row>
@@ -779,6 +802,103 @@
             </template>
           </div>
 
+          <!-- 通用尾部工具调用 -->
+          <div class="goal-loop-section">
+            <div class="goal-loop-header">
+              <div class="goal-loop-header-left">
+                <div class="goal-loop-header-icon">
+                  <el-icon><RefreshRight /></el-icon>
+                </div>
+                <div class="goal-loop-header-text">
+                  <div class="goal-loop-header-title">
+                    <span>{{ $t('agent.tailTool.title') }}</span>
+                    <el-tooltip effect="dark" :content="$t('agent.tailTool.enableDesc')" placement="top">
+                      <el-icon class="label-icon"><QuestionFilled /></el-icon>
+                    </el-tooltip>
+                  </div>
+                  <div class="goal-loop-header-desc">{{ $t('agent.tailTool.enableDesc') }}</div>
+                </div>
+              </div>
+              <el-switch v-model="form.mambo_tail_tool_enabled" />
+            </div>
+
+            <template v-if="form.mambo_tail_tool_enabled">
+              <div class="goal-loop-panel">
+                <div class="goal-loop-panel-grid">
+                  <div class="goal-loop-field">
+                    <div class="goal-loop-field-label">
+                      <el-icon><Odometer /></el-icon>
+                      <span>{{ $t('agent.tailTool.failMode') }}</span>
+                    </div>
+                    <el-select v-model="form.mambo_tail_tool_fail_mode" style="width: 100%">
+                      <el-option :label="$t('agent.tailTool.failModeSilent')" value="silent" />
+                      <el-option :label="$t('agent.tailTool.failModeMessage')" value="message" />
+                    </el-select>
+                    <div class="goal-loop-field-desc">{{ $t('agent.tailTool.failModeDesc') }}</div>
+                  </div>
+                  <div class="goal-loop-field">
+                    <div class="goal-loop-field-label">
+                      <el-icon><Timer /></el-icon>
+                      <span>{{ $t('agent.tailTool.maxRounds') }}</span>
+                      <el-tooltip effect="dark" :content="$t('agent.tailTool.maxRoundsDesc')" placement="top">
+                        <el-icon class="label-icon"><QuestionFilled /></el-icon>
+                      </el-tooltip>
+                    </div>
+                    <el-input-number v-model="form.mambo_tail_tool_max_rounds" :min="1" :max="20" style="width: 100%" />
+                    <div class="goal-loop-field-desc">{{ $t('agent.tailTool.maxRoundsDesc') }}</div>
+                  </div>
+                  <div class="goal-loop-field" v-if="form.mambo_tail_tool_fail_mode === 'message'">
+                    <div class="goal-loop-field-label">
+                      <el-icon><EditPen /></el-icon>
+                      <span>{{ $t('agent.tailTool.failMessage') }}</span>
+                    </div>
+                    <el-input v-model="form.mambo_tail_tool_fail_message" :placeholder="$t('agent.tailTool.failMessagePlaceholder')" />
+                  </div>
+                </div>
+
+                <div class="goal-loop-field">
+                  <div class="goal-loop-field-label">
+                    <el-icon><List /></el-icon>
+                    <span>{{ $t('agent.tailTool.tasks') }}</span>
+                    <el-tooltip effect="dark" :content="$t('agent.tailTool.tasksDesc')" placement="top">
+                      <el-icon class="label-icon"><QuestionFilled /></el-icon>
+                    </el-tooltip>
+                  </div>
+                  <div
+                    v-for="(task, idx) in form.mambo_tail_tool_tasks"
+                    :key="idx"
+                    class="goal-loop-condition"
+                    style="margin-bottom: 8px"
+                  >
+                    <el-select
+                      v-model="task.name"
+                      filterable
+                      allow-create
+                      default-first-option
+                      :placeholder="$t('agent.tailTool.taskNamePlaceholder')"
+                      style="width: 220px"
+                    >
+                      <el-option v-for="tool in tailToolOptions" :key="tool.name" :label="tool.name" :value="tool.name">
+                        <span>{{ tool.name }}</span>
+                        <span style="float: right; color: var(--el-text-color-secondary); font-size: 12px">{{ goalLoopToolSourceLabel(tool.source) }}</span>
+                      </el-option>
+                    </el-select>
+                    <el-input
+                      v-model="task.instruction"
+                      type="textarea"
+                      :autosize="{ minRows: 1, maxRows: 8 }"
+                      resize="vertical"
+                      :placeholder="$t('agent.tailTool.taskInstructionPlaceholder')"
+                    />
+                    <el-button link type="danger" @click="removeTailToolTask(idx)">{{ $t('agent.tailTool.removeTask') }}</el-button>
+                  </div>
+                  <el-button link type="primary" @click="addTailToolTask">{{ $t('agent.tailTool.addTask') }}</el-button>
+                  <div class="goal-loop-field-desc">{{ $t('agent.tailTool.tasksDesc') }}</div>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <el-divider />
 
           <!-- MCP 工具阈值 -->
@@ -798,6 +918,48 @@
                   controls-position="right"
                   style="width: 200px;"
                 />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-divider />
+
+          <!-- 生图工具 -->
+          <el-row :gutter="32" class="settings-row">
+            <el-col :span="24">
+              <el-form-item>
+                <template #label>
+                  <span>{{ $t('agent.imageGenEnable') }}</span>
+                  <el-tooltip effect="dark" :content="$t('agent.imageGenEnableDesc')" placement="top">
+                    <el-icon class="label-icon"><QuestionFilled /></el-icon>
+                  </el-tooltip>
+                </template>
+                <el-switch v-model="form.mambo_image_gen_enabled" />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row v-if="form.mambo_image_gen_enabled" :gutter="32" class="settings-row">
+            <el-col :span="12">
+              <el-form-item :label="$t('agent.imageGenConfigs')">
+                <el-select
+                  v-model="form.mambo_image_gen_config_ids"
+                  :placeholder="$t('agent.imageGenConfigPlaceholder')"
+                  style="width: 100%"
+                  multiple
+                  collapse-tags
+                  collapse-tags-tooltip
+                  :multiple-limit="8"
+                  clearable
+                >
+                  <el-option
+                    v-for="cfg in imageGenStore.enabledConfigs"
+                    :key="cfg.id"
+                    :label="cfg.name"
+                    :value="cfg.id"
+                  />
+                </el-select>
+                <div class="goal-loop-field-desc">{{ $t('agent.imageGenConfigsDesc') }}</div>
               </el-form-item>
             </el-col>
           </el-row>
@@ -990,13 +1152,15 @@ import { useAgentStore } from '@/stores/agentStore';
 import { useProviderStore } from '@/stores/providerStore';
 import { useSystemConfigStore } from '@/stores/systemConfigStore';
 import { useMcpStore } from '@/stores/mcpStore';
+import { useImageGenStore } from '@/stores/imageGenStore';
 import { useBackendStore } from '@/stores/backendStore'; // [新增] 引入 BackendStore
 
-import { uploadAgentAvatar, deleteAgentAvatar, getAgent, getAgentHitlTools, getGoalLoopTools } from '@/api/agentService';
+import { uploadAgentAvatar, deleteAgentAvatar, getAgent, getAgentHitlTools, getGoalLoopTools, getTailToolTools } from '@/api/agentService';
 import { getResourceDetails } from '@/api/resourceService';
-import type { Resource, Agent, HitlToolInfo, GoalLoopToolInfo, MamboAgentParameters, GoalLoopConfig } from '@/api/types';
+import type { Resource, Agent, HitlToolInfo, GoalLoopToolInfo, MamboAgentParameters, GoalLoopConfig, TailToolConfig } from '@/api/types';
 
 import AvatarUploader from '../AvatarUploader.vue';
+import AgentAvatar from '@/components/common/AgentAvatar.vue';
 import ResourceSelectorDialog from '@/components/common/dialogs/ResourceSelectorDialog.vue';
 import AgentSelectorDialog from './dialogs/AgentSelectorDialog.vue';
 import MountedResourceTags from '@/components/common/MountedResourceTags.vue';
@@ -1038,6 +1202,7 @@ const agentStore = useAgentStore();
 const providerStore = useProviderStore();
 const systemConfigStore = useSystemConfigStore();
 const mcpStore = useMcpStore();
+const imageGenStore = useImageGenStore();
 const backendStore = useBackendStore();
 
 const { currentAgentId, agentList } = storeToRefs(agentStore);
@@ -1059,6 +1224,9 @@ const hitlToolOptionsLoaded = ref(false);
 /** 任务循环「我的规则」工具名 / 参数名建议（与执行侧工具名一致） */
 const goalLoopToolOptions = ref<GoalLoopToolInfo[]>([]);
 const goalLoopToolOptionsLoaded = ref(false);
+
+/** 尾部工具调用可绑定的工具（运行态 agent_config.tools） */
+const tailToolOptions = ref<GoalLoopToolInfo[]>([]);
 
 /** 某条件已选工具对应的参数名建议列表 */
 function goalLoopToolArgs(toolName: string): string[] {
@@ -1085,6 +1253,11 @@ function removeReviewTool(toolName: string) {
 }
 
 // --- 任务循环 (GoalLoop) ---
+interface TailToolTaskRow {
+  name: string;
+  instruction: string;
+}
+
 interface GoalLoopConditionRow {
   tool: string;
   times: number;
@@ -1103,6 +1276,33 @@ function parseArgValue(raw: string): any {
   if (trimmed === 'null') return null;
   if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
   return trimmed;
+}
+
+function buildTailToolConfig(): TailToolConfig {
+  return {
+    enabled: true,
+    fail_mode: form.mambo_tail_tool_fail_mode,
+    fail_message: form.mambo_tail_tool_fail_message || null,
+    tasks: form.mambo_tail_tool_tasks
+      .filter(t => t.name.trim())
+      .map(t => ({ name: t.name.trim(), instruction: t.instruction.trim() || null })),
+    max_rounds: form.mambo_tail_tool_max_rounds || 1,
+  };
+}
+
+function resetTailToolForm() {
+  form.mambo_tail_tool_fail_mode = 'silent';
+  form.mambo_tail_tool_fail_message = '';
+  form.mambo_tail_tool_tasks = [];
+  form.mambo_tail_tool_max_rounds = 1;
+}
+
+function addTailToolTask() {
+  form.mambo_tail_tool_tasks.push({ name: '', instruction: '' });
+}
+
+function removeTailToolTask(idx: number) {
+  form.mambo_tail_tool_tasks.splice(idx, 1);
 }
 
 function buildGoalLoopConfig(): GoalLoopConfig {
@@ -1197,6 +1397,7 @@ const form = reactive({
 
   // Mambo 专属配置
   mambo_general_purpose: false,
+  mambo_max_continue_attempts: 3,
   mambo_planning_enabled: true,
   mambo_show_enabled: true,
   mambo_memory_enabled: false,
@@ -1233,8 +1434,19 @@ const form = reactive({
   mambo_goal_loop_objective: '',
   mambo_goal_loop_conditions: [] as GoalLoopConditionRow[],
 
+  // Mambo 尾部工具调用
+  mambo_tail_tool_enabled: false,
+  mambo_tail_tool_fail_mode: 'silent' as 'silent' | 'message',
+  mambo_tail_tool_fail_message: '',
+  mambo_tail_tool_tasks: [] as TailToolTaskRow[],
+  mambo_tail_tool_max_rounds: 1,
+
   // Mambo MCP 工具阈值
   mambo_mcp_threshold: 15,
+
+  // Mambo 生图工具
+  mambo_image_gen_enabled: false,
+  mambo_image_gen_config_ids: [] as string[],
 });
 
 // --- Backend 挂载逻辑 [新增] ---
@@ -1377,6 +1589,7 @@ watch(agentData, async (newVal) => {
       mcp_direct_tool_threshold: 15,
     };
     form.mambo_general_purpose = mamboParams.include_general_purpose ?? false;
+    form.mambo_max_continue_attempts = mamboParams.max_continue_attempts ?? 3;
     form.mambo_planning_enabled = mamboParams.enable_planning ?? true;
     form.mambo_show_enabled = mamboParams.enable_show ?? true;
     form.mambo_memory_enabled = mamboParams.enable_memory ?? false;
@@ -1455,13 +1668,40 @@ watch(agentData, async (newVal) => {
       resetGoalLoopForm();
     }
 
+    // 尾部工具调用配置还原
+    const ttCfg = mamboParams.tail_tool;
+    if (ttCfg) {
+      form.mambo_tail_tool_enabled = true;
+      form.mambo_tail_tool_fail_mode = ttCfg.fail_mode === 'message' ? 'message' : 'silent';
+      form.mambo_tail_tool_fail_message = ttCfg.fail_message || '';
+      form.mambo_tail_tool_tasks = (ttCfg.tasks || []).map(t => ({
+        name: t.name,
+        instruction: t.instruction || '',
+      }));
+      form.mambo_tail_tool_max_rounds = ttCfg.max_rounds ?? 1;
+    } else {
+      form.mambo_tail_tool_enabled = false;
+      resetTailToolForm();
+    }
+
     // MCP 工具阈值
     form.mambo_mcp_threshold = mamboParams.mcp_direct_tool_threshold ?? 15;
+
+    // 生图工具配置还原
+    const igCfg = mamboParams.image_gen;
+    form.mambo_image_gen_enabled = igCfg?.enabled ?? false;
+    form.mambo_image_gen_config_ids = igCfg
+      ? [...(igCfg.configIds ?? []), ...(igCfg.configId ? [igCfg.configId] : [])].filter(
+          (id, index, arr) => id && arr.indexOf(id) === index,
+        )
+      : [];
 
     // 加载 HITL 可审核工具列表
     fetchHitlTools(newVal.id);
     // 加载任务循环「我的规则」工具/参数建议列表
     fetchGoalLoopTools(newVal.id);
+    // 加载尾部工具调用可绑定的工具列表
+    fetchTailToolTools(newVal.id);
 
     if (newVal.resourcePromptList && newVal.resourcePromptList.length > 0) {
       const rpList = newVal.resourcePromptList;
@@ -1687,6 +1927,14 @@ async function fetchHitlTools(agentId: string) {
   }
 }
 
+async function fetchTailToolTools(agentId: string) {
+  try {
+    tailToolOptions.value = await getTailToolTools(agentId);
+  } catch {
+    tailToolOptions.value = [];
+  }
+}
+
 async function fetchGoalLoopTools(agentId: string) {
   goalLoopToolOptionsLoaded.value = false;
   try {
@@ -1737,6 +1985,7 @@ async function handleDeleteAvatar() {
 function buildMamboAgentParameters(): MamboAgentParameters | null {
   const params = {
     include_general_purpose: form.mambo_general_purpose,
+    max_continue_attempts: form.mambo_max_continue_attempts,
     enable_planning: form.mambo_planning_enabled,
     enable_show: form.mambo_show_enabled,
     enable_memory: form.mambo_memory_enabled,
@@ -1776,6 +2025,11 @@ function buildMamboAgentParameters(): MamboAgentParameters | null {
       auto_snapshot: true,
     } : null,
     goal_loop: form.mambo_goal_loop_enabled ? buildGoalLoopConfig() : null,
+    tail_tool: form.mambo_tail_tool_enabled ? buildTailToolConfig() : null,
+    image_gen: form.mambo_image_gen_enabled ? {
+      enabled: true,
+      configIds: form.mambo_image_gen_config_ids.filter(Boolean),
+    } : null,
     mcp_direct_tool_threshold: form.mambo_mcp_threshold,
   };
   return params;
@@ -1893,6 +2147,7 @@ onMounted(() => {
   if (backendStore.backendList.length === 0) {
     backendStore.fetchBackends(); // [新增] 初始化拉取 Backend 列表
   }
+  imageGenStore.fetchConfigs(); // [新增] 生图配置列表
 });
 </script>
 

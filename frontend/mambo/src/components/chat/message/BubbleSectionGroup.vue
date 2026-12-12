@@ -49,7 +49,7 @@
               v-for="(fileMsg, idx) in group.fileSubMessages"
               :key="'bg-' + fileMsg.id"
               class="group-mode-stack-bg"
-              :class="{ 'is-hidden': pinnedFileId === fileMsg.id }"
+              :class="{ 'is-hidden': effectivePinnedId === fileMsg.id }"
               :style="bgLayerStyle(idx)"
             >
               <img
@@ -117,15 +117,16 @@
           :class="{
             'has-review': tool.type === 'ReviewTool',
             'has-ask-user': tool.type === 'AskUser',
-            'is-mcp-wrapped': isMcpWrapped(tool),
+            'is-mcp-wrapped': isWrappedTool(tool),
           }"
           @click="$emit('open-tool-dialog', tool.id)"
         >
           <el-icon>
             <Warning v-if="tool.type === 'ReviewTool'" style="color: var(--el-color-warning)" />
             <QuestionFilled v-else-if="tool.type === 'AskUser'" style="color: var(--el-color-primary)" />
-            <Loading v-else-if="tool.status === 'generating'" class="is-loading" />
-            <CircleClose v-else-if="isToolError(tool)" style="color: var(--el-color-error)" />
+            <Loading v-else-if="toolVisual(tool) === 'generating'" class="is-loading" />
+            <CircleClose v-else-if="toolVisual(tool) === 'error'" style="color: var(--el-color-error)" />
+            <Warning v-else-if="toolVisual(tool) === 'interrupted'" style="color: var(--el-color-warning)" />
             <CircleCheck v-else style="color: var(--el-color-success)" />
           </el-icon>
           <span class="minimized-item-title">{{ getToolBubbleText(tool) }}</span>
@@ -157,6 +158,7 @@ import { useChatInteractionStore } from '@/stores/chatInteractionStore';
 import SubMessageItem from '../SubMessageItem.vue';
 import type { BubbleSectionGroup } from '@/composables/useAssistantTimeline';
 import { unpackMcpToolCall, getToolArgsSummary, parseGoalLoopRound } from '@/utils/mcpToolUnpack';
+import { getToolVisualState } from '@/utils/toolVisualState';
 import { Edit, CopyDocument, ArrowUpBold, ArrowDownBold, Warning, Loading, CircleClose, CircleCheck, QuestionFilled, Document, ArrowLeft, ArrowRight } from '@element-plus/icons-vue';
 
 const { t } = useI18n();
@@ -252,9 +254,16 @@ const isGroupMode = computed(() => {
 /** 当前置顶的文件 ID（默认第一张） */
 const pinnedFileId = ref<string | null>(null)
 
+/** 有效置顶文件 ID：未手动置顶或指向失效项时回退到第一张 */
+const effectivePinnedId = computed(() => {
+  const list = props.group.fileSubMessages ?? []
+  if (pinnedFileId.value && list.some(sm => sm.id === pinnedFileId.value)) return pinnedFileId.value
+  return list[0]?.id ?? null
+})
+
 /** 置顶的 File 子消息 */
 const pinnedFileMsg = computed(() => {
-  const targetId = pinnedFileId.value || props.group.fileSubMessages?.[0]?.id || null
+  const targetId = effectivePinnedId.value
   return props.group.fileSubMessages?.find(sm => sm.id === targetId) || null
 })
 
@@ -294,9 +303,8 @@ function pinPrev() {
 function bgLayerStyle(idx: number) {
   if (!props.group.fileSubMessages) return {}
   const total = props.group.fileSubMessages.length
-  const isActive = pinnedFileId.value === props.group.fileSubMessages[idx].id
   return {
-    zIndex: isActive ? total + 1 : total - idx,
+    zIndex: Math.min(total - idx, 9),
   }
 }
 
@@ -327,14 +335,23 @@ function getToolArgsSummaryText(tool: SubMessage): string {
 function getToolBubbleText(tool: SubMessage): string {
   const name = getToolName(tool);
   const args = getToolArgsSummaryText(tool);
-  return args ? `${name} ${args}` : name;
+  const base = args ? `${name} ${args}` : name;
+  if (tool.type === 'McpTool' && getToolVisualState(tool) === 'interrupted') {
+    return `${base} · ${t('chat.message.mcp.interruptedShort')}`;
+  }
+  return base;
 }
 
-function isMcpWrapped(tool: SubMessage): boolean {
+/** 工具气泡统一视觉状态（生成中 / 错误 / 已中断 / 成功） */
+function toolVisual(tool: SubMessage) {
+  return getToolVisualState(tool);
+}
+
+function isWrappedTool(tool: SubMessage): boolean {
   if (tool.type === 'AskUser') return false;
   const content = getParsedContent(tool);
   if (!content) return false;
-  return unpackMcpToolCall(content).isMcpWrapped;
+  return unpackMcpToolCall(content).isWrapped;
 }
 
 /** tool_call_id → SecurityReviewContent 映射 */
@@ -363,12 +380,6 @@ function getSecurityReviewForTool(tool: SubMessage): SecurityReviewContent | und
     }
   } catch { /* ignore */ }
   return undefined;
-}
-
-function isToolError(tool: SubMessage): boolean {
-  if (tool.type !== 'McpTool') return false;
-  const content = getParsedContent(tool) as McpToolContent | null;
-  return content?.is_error || false;
 }
 
 /** 是否为 GoalLoopMiddleware 注入的轮次边界 get_goal（config.is_goal_loop_round 标志） */
@@ -630,11 +641,13 @@ function fileGroupPreviewIndex(fileIdx: number): number {
   cursor: pointer;
   z-index: 20;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.2s;
   font-size: 14px;
 }
 .group-mode-main:hover .group-mode-arrow {
   opacity: 1;
+  pointer-events: auto;
 }
 .group-mode-arrow:hover {
   background: rgba(0, 0, 0, 0.65);
@@ -661,6 +674,7 @@ function fileGroupPreviewIndex(fileIdx: number): number {
   background: var(--el-fill-color);
   opacity: 0.5;
   transition: transform 0.25s ease;
+  pointer-events: none;
 }
 .group-mode-stack-bg.is-hidden {
   opacity: 0;

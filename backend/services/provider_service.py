@@ -2,7 +2,7 @@
 
 import httpx
 import json
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from urllib.parse import urlparse
 
@@ -10,6 +10,24 @@ from backend import schemas
 from backend.crud import setting_crud
 from backend.config.llm_parameters import SUPPORTED_LLM_PARAMETERS
 from backend.config.model_presets import MODEL_PRESETS, ModelPreset
+from backend.schemas.enums import ModelType
+from backend.utils.google_vertex import (
+    build_vertex_client,
+    is_vertex_api_host,
+    parse_vertex_api_host,
+)
+
+
+async def _resolve_proxy_url(db: AsyncSession, use_proxy_flag: bool = False) -> Optional[str]:
+    """按需读取全局代理配置。"""
+    if not use_proxy_flag:
+        return None
+    proxy_enabled_setting = await setting_crud.get_setting(db, "proxy_enabled")
+    if proxy_enabled_setting and proxy_enabled_setting.value == 'True':
+        proxy_url_setting = await setting_crud.get_setting(db, "proxy_url")
+        if proxy_url_setting and proxy_url_setting.value:
+            return proxy_url_setting.value
+    return None
 
 
 async def _get_http_client_with_proxy(
@@ -20,14 +38,7 @@ async def _get_http_client_with_proxy(
     """
     根据需要创建一个配置了代理的 httpx.AsyncClient 实例。
     """
-    proxy_url = None
-    if use_proxy_flag:
-        proxy_enabled_setting = await setting_crud.get_setting(db, "proxy_enabled")
-        if proxy_enabled_setting and proxy_enabled_setting.value == 'True':
-            proxy_url_setting = await setting_crud.get_setting(db, "proxy_url")
-            if proxy_url_setting and proxy_url_setting.value:
-                proxy_url = proxy_url_setting.value
-
+    proxy_url = await _resolve_proxy_url(db, use_proxy_flag)
     return httpx.AsyncClient(proxy=proxy_url, timeout=timeout)
 
 
@@ -66,18 +77,23 @@ async def test_connection_to_provider(
         db: AsyncSession,
         api_host: str,
         api_key: str,
-        use_proxy: bool
+        use_proxy: bool,
+        worker_type: Optional[str] = None,
 ) -> schemas.ConnectionTestResponse:
     """
     测试与外部LLM服务商的连接，并可选择通过代理进行。
+
+    ``worker_type`` 是生图执行器时改走纯生图端点探测。
     """
     try:
-        if api_host == "https://generativelanguage.googleapis.com/v1beta":
-            func1 = fetch_models_from_provider_google
+        if is_vertex_api_host(api_host):
+            return await _test_vertex_connection(db, api_host, api_key, use_proxy)
+        if api_host.rstrip("/") == "https://generativelanguage.googleapis.com/v1beta":
+            await fetch_models_from_provider_google(db, api_host, api_key, use_proxy)
         else:
-            func1 = fetch_models_from_provider
-
-        await func1(db, api_host, api_key, use_proxy)
+            await fetch_models_from_provider(
+                db, api_host, api_key, use_proxy, worker_type
+            )
         return schemas.ConnectionTestResponse(status="success", message="连接成功！", code="CONNECTION_OK")
     except json.JSONDecodeError:
         return schemas.ConnectionTestResponse(
@@ -102,6 +118,63 @@ async def test_connection_to_provider(
     except Exception as e:
         print(f"Unhandled exception during connection test: {e}")
         return schemas.ConnectionTestResponse(status="error", message=f"发生未知错误。", code="CONNECTION_UNKNOWN")
+
+
+async def _test_vertex_connection(
+        db: AsyncSession,
+        api_host: str,
+        api_key: str,
+        use_proxy: bool,
+) -> schemas.ConnectionTestResponse:
+    """Agent Platform 的连通性探测。
+
+    平台侧的模型列表接口（ModelGardenService.ListPublisherModels）只接受 OAuth，
+    用 API key 必然 401，因此这里改发一次最小推理请求来验证鉴权与项目权限。
+    """
+    try:
+        endpoint = parse_vertex_api_host(api_host)
+    except ValueError as e:
+        return schemas.ConnectionTestResponse(
+            status="error", code="CONNECTION_INVALID_HOST", message=f"连接失败: {e}"
+        )
+
+    proxy_url = await _resolve_proxy_url(db, use_proxy)
+    client = build_vertex_client(endpoint, api_key, proxy_url=proxy_url)
+    presets = _models_from_presets(api_host)
+    probe_model = presets[0].modelId if presets else "gemini-4-neon"
+
+    try:
+        await client.aio.models.generate_content(
+            model=probe_model,
+            contents="hi",
+            config={"max_output_tokens": 16},
+        )
+        return schemas.ConnectionTestResponse(status="success", message="连接成功！", code="CONNECTION_OK")
+    except Exception as e:
+        status_code = getattr(e, "code", None)
+        detail = getattr(e, "message", None) or str(e)
+        if status_code == 404:
+            return schemas.ConnectionTestResponse(
+                status="success",
+                code="CONNECTION_OK",
+                message=f"连接成功，但当前项目未开通 {probe_model}，请改选已开通的模型。",
+            )
+        if status_code in (401, 403):
+            return schemas.ConnectionTestResponse(
+                status="error",
+                code="CONNECTION_HTTP_ERROR",
+                message=f"连接失败: 鉴权或权限不足 ({status_code})。{detail[:200]}",
+            )
+        return schemas.ConnectionTestResponse(
+            status="error",
+            code="CONNECTION_UNKNOWN",
+            message=f"连接失败: {detail[:200]}",
+        )
+    finally:
+        try:
+            await client.aio.aclose()
+        except Exception:
+            pass
 
 
 def _extract_host_from_url(url: str) -> str:
@@ -170,16 +243,60 @@ def _enrich_with_presets(
     return enriched
 
 
+def _models_from_presets(api_host: str) -> List[schemas.AIModelBase]:
+    """按域名取出预置模型。
+
+    用于无法从 API 拉取列表的服务商：Agent Platform 的模型列表接口只接受 OAuth，
+    用 API key 必然 401，所以直接给出可手选的候选集。
+    """
+    presets = MODEL_PRESETS.get(_extract_host_from_url(api_host))
+    if not presets:
+        return []
+
+    valid_parameter_keys = {param.key for param in SUPPORTED_LLM_PARAMETERS}
+    models: List[schemas.AIModelBase] = []
+    for preset in presets:
+        meta = schemas.AIModelMetaConfig(
+            context_length=preset.context_length,
+            max_output_tokens=preset.max_output_tokens,
+            tokenizer=preset.tokenizer,
+            input_modalities=preset.input_modalities,
+            output_modalities=preset.output_modalities,
+            supported_parameters=[
+                key for key in preset.supported_parameters if key in valid_parameter_keys
+            ] or None,
+        )
+        models.append(
+            schemas.AIModelBase(
+                modelId=preset.modelId,
+                name=preset.name,
+                meta_config=meta,
+            )
+        )
+    return models
+
+
 async def fetch_models_from_provider(
         db: AsyncSession,
         api_host: str,
         api_key: str,
-        use_proxy: bool
+        use_proxy: bool,
+        worker_type: Optional[str] = None,
 ) -> List[schemas.AIModelBase]:
     """
     调用外部LLM服务商的API以获取其提供的模型列表，并解析元数据。
     解析完成后自动使用预置注册表（MODEL_PRESETS）补全缺失的元数据字段。
+
+    ``worker_type`` 是生图执行器时改走纯生图端点（``/images/models`` 等），
+    返回的模型全部标记为 ``model_type=image``。
     """
+    from backend.services.generation.image_executors import is_image_worker
+
+    if is_image_worker(worker_type):
+        return await fetch_models_from_image_provider(
+            db, api_host, api_key, use_proxy, worker_type
+        )
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -255,6 +372,69 @@ async def fetch_models_from_provider(
         return _enrich_with_presets(processed_models, api_host)
 
 
+async def fetch_models_from_image_provider(
+        db: AsyncSession,
+        api_host: str,
+        api_key: str,
+        use_proxy: bool,
+        worker_type: Optional[str] = None,
+) -> List[schemas.AIModelBase]:
+    """纯生图执行器的模型列表（``/images/models`` 或 ``/models``）。
+
+    返回的模型一律 ``model_type=image``；OpenRouter 的 ``/images/models`` 还会给出
+    ``architecture`` 与 ``supported_parameters`` 描述符，存进
+    ``meta_config.image_capabilities``，供执行器做参数裁剪与配置页展示。
+    """
+    from backend.services.generation.image_executors import resolve_executor
+
+    executor = resolve_executor(worker_type, api_host)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    path = "/images/models" if executor.key == "openrouter_images" else "/models"
+    url = f"{api_host.rstrip('/')}{path}"
+
+    async with await _get_http_client_with_proxy(
+        db, use_proxy_flag=use_proxy, timeout=30
+    ) as client:
+        response = await client.get(url, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+
+    model_list = data.get("data", []) if isinstance(data, dict) else []
+    if not isinstance(model_list, list):
+        raise json.JSONDecodeError("响应体中的 'data' 字段不是一个列表", str(data), 0)
+
+    processed: List[schemas.AIModelBase] = []
+    for model in model_list:
+        if not (isinstance(model, dict) and model.get("id")):
+            continue
+
+        architecture = model.get("architecture") or {}
+        supported_parameters = model.get("supported_parameters")
+        meta: Dict[str, Any] = {
+            "output_modalities": ["image"],
+            "input_modalities": architecture.get("input_modalities") or ["text"],
+        }
+        if supported_parameters:
+            meta["image_capabilities"] = {
+                "architecture": architecture or None,
+                "supported_parameters": supported_parameters,
+                "supports_streaming": model.get("supports_streaming"),
+            }
+
+        processed.append(
+            schemas.AIModelBase(
+                modelId=model.get("id"),
+                name=model.get("name") or model.get("id"),
+                model_type=ModelType.IMAGE,
+                meta_config=schemas.AIModelMetaConfig(**meta),
+            )
+        )
+    return processed
+
+
 async def fetch_models_from_provider_google(
         db: AsyncSession,
         api_host: str,
@@ -264,6 +444,10 @@ async def fetch_models_from_provider_google(
     """
     调用外部LLM服务商的API以获取其提供的模型列表，并解析元数据。
     """
+    if is_vertex_api_host(api_host):
+        # 平台侧的模型列表接口只接受 OAuth（API key 会 401），直接返回预置表。
+        return _models_from_presets(api_host)
+
     headers = {
         "Content-Type": "application/json",
     }
@@ -320,5 +504,7 @@ async def fetch_models_from_provider_google(
                     meta_config=meta_config_obj
                 )
             )
-        return processed_models
+        # Google 的 ListModels 只给 token 上限，不含多模态与可用参数，
+        # 交由预置注册表补全（API 已返回的字段保持不变）。
+        return _enrich_with_presets(processed_models, api_host)
 

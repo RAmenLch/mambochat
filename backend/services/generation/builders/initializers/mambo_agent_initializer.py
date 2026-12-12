@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from typing import Tuple, List, Dict, Any, Optional
+from typing import Tuple, List, Dict, Any, Optional, Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 from langchain_core.tools import BaseTool
 
@@ -22,18 +22,18 @@ from mambo_agents.middleware.mcp import mcp_tool_name
 
 from backend.services.generation.tools.base_tool_provider import BaseToolProvider
 from backend.services.generation.tools.mambo_mcp_tool_provider import MamboMCPToolProvider
-from backend.services.generation.tools.suggest_tool_provider import SuggestToolProvider
 from backend.services.generation.tools.ask_user_tool_provider import AskUserToolProvider
+from backend.services.generation.tools.tail_tool_provider import TailToolProvider
 from backend.services.generation.tools.kb_tool_provider import KBToolProvider
 from backend.services.generation.tools.mambo_builtin_tool_provider import (
     MamboAgentBuiltinToolProvider,
 )
+from backend.services.generation.tools.deepseek_web_api import WebSearchConfig
 from backend.services.generation.tools.web_search_tool_provider import WebSearchToolProvider
 from backend.schemas.enums import WebSearchMode
 from backend.services.file_service import FileService
 
 logger = logging.getLogger(__name__)
-
 
 class MamboAgentInitializer(AbstractAgentInitializer):
     """Mambo Agent 初始化器。
@@ -55,7 +55,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
         enable_resource_merge: bool = False,
         external_tools: Optional[List[BaseTool]] = None,
         web_search_mode: Optional[WebSearchMode] = None,
-        web_search_proxy_url: Optional[str] = None,
+        web_search_config: Optional[WebSearchConfig] = None,
     ):
         self.db = db
         self.agent = agent
@@ -64,7 +64,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
         self.enable_resource_merge = enable_resource_merge
         self.external_tools = external_tools or []
         self.web_search_mode = web_search_mode
-        self.web_search_proxy_url = web_search_proxy_url
+        self.web_search_config = web_search_config
 
         self.providers: List[BaseToolProvider] = []
         self.hitl_interrupt_on: Dict[str, bool] = {}
@@ -108,6 +108,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
         mcp_server_configs = None
         mcp_exclude_tools = None
 
+        enable_suggest = False
         if self.enable_tools:
             params = self.agent.parsed_model_parameters
 
@@ -131,11 +132,10 @@ class MamboAgentInitializer(AbstractAgentInitializer):
 
             # WebSearch 内置搜索工具
             if self.web_search_mode is not None:
-                self.providers.append(WebSearchToolProvider(self.web_search_mode, proxy_url=self.web_search_proxy_url))
+                self.providers.append(WebSearchToolProvider(self.web_search_mode, config=self.web_search_config))
 
+            # Suggest 建议 (改由 Builder 挂尾部工具,不再用 Provider)
             enable_suggest = params.get("enable_suggest", False)
-            if enable_suggest:
-                self.providers.append(SuggestToolProvider(enable_suggest=True))
 
             enable_ask_user = params.get("enable_ask_user", False)
             if enable_ask_user:
@@ -212,7 +212,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
                         enable_resource_merge=self.enable_resource_merge,
                         external_tools=self.external_tools,
                         web_search_mode=self.web_search_mode,
-                        web_search_proxy_url=self.web_search_proxy_url,
+                        web_search_config=self.web_search_config,
                     )
                 elif atype in (AgentTypeEnum.DEEP.value, "DeepAgent"):
                     from backend.services.generation.builders.initializers.deep_agent_initializer import (
@@ -226,7 +226,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
                         enable_resource_merge=self.enable_resource_merge,
                         external_tools=self.external_tools,
                         web_search_mode=self.web_search_mode,
-                        web_search_proxy_url=self.web_search_proxy_url,
+                        web_search_config=self.web_search_config,
                     )
                 else:
                     from backend.services.generation.builders.initializers.agent_react_initializer import (
@@ -240,7 +240,7 @@ class MamboAgentInitializer(AbstractAgentInitializer):
                         enable_resource_merge=self.enable_resource_merge,
                         external_tools=self.external_tools,
                         web_search_mode=self.web_search_mode,
-                        web_search_proxy_url=self.web_search_proxy_url,
+                        web_search_config=self.web_search_config,
                     )
 
                 sub_config, _ = await sub_init.initialize()
@@ -364,6 +364,32 @@ class MamboAgentInitializer(AbstractAgentInitializer):
         enable_show = mambo_params.enable_show
         memory_resource_ids = mambo_params.memory_resource_ids
 
+        # --- 生图工具（标准实现，可挂多个配置）---
+        image_gen_standards: List[Any] = []
+        image_gen_tools: Optional[List[str]] = None
+        ig = mambo_params.image_gen
+        if self.enable_tools and ig is not None and ig.enabled and ig.config_id_list:
+            from backend.services.generation.agent.image_gen.factory import (
+                build_image_gen_entries,
+            )
+
+            image_gen_standards = await build_image_gen_entries(
+                self.db, ig.config_id_list
+            )
+            if not image_gen_standards:
+                logger.warning("生图配置全部不可用，跳过生图工具")
+            else:
+                # 工具集取并集：某个配置没开一条龙时，它不会出现在该工具的候选清单里
+                image_gen_tools = sorted(
+                    {name for entry in image_gen_standards for name in entry.tools}
+                )
+                for tool_name in image_gen_tools:
+                    builtin_provider.register_tool(tool_name)
+
+        # 尾部工具调用：注册 tail_tool 的追踪 provider（正文误调用时落库，避免其后内容缓存失效）
+        if enable_suggest or (mambo_params.tail_tool is not None and mambo_params.tail_tool.enabled):
+            self.providers.append(TailToolProvider())
+
         # 构建 memory_resource_roots（类似 skill_resource_roots）
         memory_roots: Dict[str, str] = {}
         if enable_memory and memory_resource_ids:
@@ -383,12 +409,18 @@ class MamboAgentInitializer(AbstractAgentInitializer):
         security_review_llm_config: Optional[ModelConfig] = None
         sr = mambo_params.security_review
         if sr and sr.enabled:
+            lang_setting = await setting_crud.get_setting(self.db, "language")
+            system_language = lang_setting.value if lang_setting else "zh-CN"
+            review_language: Literal["zh", "en"] = (
+                "zh" if system_language.startswith("zh") else "en"
+            )
             security_review_config = SecurityReviewAgentConfig(
                 enabled=True,
                 model_id=sr.model_id,
                 system_prompt=sr.system_prompt,
                 review_tools=sr.review_tools,
                 agent_max_steps=sr.agent_max_steps,
+                language=review_language,
             )
             if security_review_config.model_id:
                 sr_model = await provider_crud.get_model(self.db, security_review_config.model_id)
@@ -514,6 +546,18 @@ class MamboAgentInitializer(AbstractAgentInitializer):
                 "blocked_threshold": gl.blocked_threshold,
             }
 
+        # --- 通用尾部工具调用配置 (TailToolMiddleware) ---
+        tail_tool_config: Optional[Dict[str, Any]] = None
+        tt = mambo_params.tail_tool
+        if tt is not None and tt.enabled:
+            tail_tool_config = {
+                "enabled": True,
+                "fail_mode": tt.fail_mode,
+                "fail_message": tt.fail_message or "",
+                "tasks": [t.model_dump(exclude_none=True) for t in (tt.tasks or [])],
+                "max_rounds": tt.max_rounds,
+            }
+
         agent_config = AgentConfig(
             name=self.agent.name,
             description=self.agent.description or "",
@@ -528,10 +572,13 @@ class MamboAgentInitializer(AbstractAgentInitializer):
             default_backend_id=self.agent.defaultBackendId,
             skill_resource_roots=skill_resource_roots if skill_resource_roots else None,
             include_general_purpose=include_gp,
+            max_continue_attempts=mambo_params.max_continue_attempts,
             enable_summarization=enable_sum,
             summarization_config=sum_config.model_dump() if (enable_sum and sum_config) else None,
             enable_planning=enable_planning,
             enable_show=enable_show,
+            image_gen_standards=image_gen_standards or None,
+            image_gen_tools=image_gen_tools,
             memory_resource_roots=memory_roots if memory_roots else None,
             security_review_config=security_review_config,
             security_review_llm_config=security_review_llm_config,
@@ -540,9 +587,11 @@ class MamboAgentInitializer(AbstractAgentInitializer):
             enable_version_control=enable_vc,
             version_control_config=vc_config,
             goal_loop_config=goal_loop_config,
+            tail_tool_config=tail_tool_config,
             mcp_server_configs=mcp_server_configs,
             mcp_exclude_tools=mcp_exclude_tools,
             mcp_direct_tool_threshold=mambo_params.mcp_direct_tool_threshold,
+            enable_suggest=enable_suggest,
         )
 
         return agent_config, additional_system_prompt

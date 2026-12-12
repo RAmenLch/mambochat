@@ -19,6 +19,13 @@ export const LAST_ACTIVE_CHAT_KEY = 'mambo_last_active_chat_id';
 export const useChatSessionStore = defineStore('chatSession', () => {
   // --- State ---
   const currentChatId = ref<string | null>(null);
+  const currentGroupId = ref<string | null>(null);
+  /**
+   * 最近一次进入的群组父节点 ID。
+   * 用于「从群内打开成员会话后返回群」：进入普通会话时 currentGroupId 会被清空，
+   * 这里保留来源群直到用户明确进入其它会话/群。
+   */
+  const lastGroupId = ref<string | null>(null);
   const currentChatMessages = ref<Message[]>([]);
   const isChatHistoryLoading = ref(false);
   const activeSubscriptions = new Map<string, AbortController>();
@@ -41,6 +48,18 @@ export const useChatSessionStore = defineStore('chatSession', () => {
     const chat = chatListStore.chatList.find(c => c.id === currentChatId.value);
     return chat?.itemType === 'chat' ? chat : null;
   });
+
+  /**
+   * 当前选中的群组父节点（itemType=folder 且 folderType=group）。
+   */
+  const currentGroup = computed((): Chat | null => {
+    const chatListStore = useChatListStore();
+    if (!currentGroupId.value) return null;
+    const chat = chatListStore.chatList.find(c => c.id === currentGroupId.value);
+    return chat && chat.folderType === 'group' ? chat : null;
+  });
+
+  const isGroupSelected = computed((): boolean => currentGroupId.value !== null);
 
   /**
    * 判断当前会话是否正在生成消息。
@@ -281,10 +300,33 @@ export const useChatSessionStore = defineStore('chatSession', () => {
 
     // 如果选择的是文件夹或无效项，则清空会话
     if (!item || item.itemType === 'folder') {
+      // 群组父节点：进入群页面，不请求普通消息
+      if (item && item.folderType === 'group') {
+        currentGroupId.value = chatId;
+        lastGroupId.value = chatId;
+        currentChatId.value = chatId;
+        currentChatMessages.value = [];
+        isChatHistoryLoading.value = false;
+        try {
+          const { useGroupChatStore } = await import('./groupChatStore');
+          await useGroupChatStore().refresh(chatId, true);
+        } catch (error) {
+          console.error(`Failed to load group ${chatId}:`, error);
+        }
+        return;
+      }
+      currentGroupId.value = null;
       clearSession();
       // 仍然设置ID以保持列表高亮
       currentChatId.value = item ? chatId : null;
       return;
+    }
+
+    currentGroupId.value = null;
+
+    // 只有群成员会话（parentId 指向来源群）才保留「返回群」的上下文
+    if (lastGroupId.value && item.parentId !== lastGroupId.value) {
+      lastGroupId.value = null;
     }
 
     // 记录最后一次活跃的会话ID，用于页面刷新后恢复上下文
@@ -298,7 +340,9 @@ export const useChatSessionStore = defineStore('chatSession', () => {
     systemPromptResources.value = [];
 
     try {
-      const chatWithMessages = await getChatWithMessages(chatId);
+      const chatWithMessages = await getChatWithMessages(chatId, true);
+      // 打开会话即推进已读水位（服务端同步），并清除本地未读徽标
+      chatListStore.markChatRead(chatId);
       // 更新chatListStore中的会话数据，以同步最新信息
       const chatIndex = chatListStore.chatList.findIndex(c => c.id === chatId);
       if (chatIndex !== -1) {
@@ -328,6 +372,7 @@ export const useChatSessionStore = defineStore('chatSession', () => {
    */
   function clearSession() {
     currentChatId.value = null;
+    currentGroupId.value = null;
     currentChatMessages.value = [];
     isChatHistoryLoading.value = false;
     searchTargetSubMessageId.value = null;
@@ -340,6 +385,45 @@ export const useChatSessionStore = defineStore('chatSession', () => {
    */
   function setSearchTarget(subMessageId: string | null) {
     searchTargetSubMessageId.value = subMessageId;
+  }
+
+  // --- 前台 / 网络恢复后的订阅校准 ---
+  //
+  // 锁屏、切后台、浏览器进程被回收时，TCP 连接往往不会有 RST 通知，
+  // SSE 读请求会一直挂着：既没有 onClose 也没有 onError，界面会永远停在"生成中"。
+  // 回到前台或网络恢复时主动重建生成中的订阅：
+  // 服务端首帧即全量 replace，重建等价于一次无副作用的状态对齐。
+  const RESUME_QUIET_PERIOD = 2000;
+  const RECONCILE_MIN_INTERVAL = 3000;
+  let hiddenAt = 0;
+  let lastReconcileAt = 0;
+
+  function reconcileGeneratingStreams() {
+    if (!currentChatId.value) return;
+    const now = Date.now();
+    if (now - lastReconcileAt < RECONCILE_MIN_INTERVAL) return;
+
+    const generatingMessages = currentChatMessages.value.filter(msg => msg.status === 'generating');
+    if (generatingMessages.length === 0) return;
+
+    lastReconcileAt = now;
+    const interactionStore = useChatInteractionStore();
+    generatingMessages.forEach(msg => interactionStore._subscribeToMessageStream(msg));
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        return;
+      }
+      // 短暂切换（输入法、切一下 tab）不值得重建连接
+      if (hiddenAt && Date.now() - hiddenAt < RESUME_QUIET_PERIOD) return;
+      reconcileGeneratingStreams();
+    });
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', () => reconcileGeneratingStreams());
   }
 
   // --- Internal Methods (供 chatInteractionStore 调用) ---
@@ -486,6 +570,8 @@ export const useChatSessionStore = defineStore('chatSession', () => {
   return {
     // State
     currentChatId,
+    currentGroupId,
+    lastGroupId,
     currentChatMessages,
     isChatHistoryLoading,
     activeSubscriptions,
@@ -493,6 +579,8 @@ export const useChatSessionStore = defineStore('chatSession', () => {
 
     // Getters
     currentChat,
+    currentGroup,
+    isGroupSelected,
     isGenerating,
     pendingReviewSubMessages,
     isPendingReview,

@@ -50,8 +50,34 @@ export interface GoalLoopConfig {
   blocked_threshold?: number | null
 }
 
+/** 尾部工具调用任务：名称 + 具体使用说明 */
+export interface TailToolTask {
+  name: string
+  instruction?: string | null
+}
+
+/** 通用尾部工具调用配置（TailToolMiddleware） */
+export interface TailToolConfig {
+  enabled: boolean
+  fail_mode: 'silent' | 'message'
+  fail_message?: string | null
+  tasks?: TailToolTask[] | null
+  /** 尾部工具执行的最大轮数（阈值）；1=单轮。suggest 启用时后端强制为 1 */
+  max_rounds?: number | null
+}
+
+export interface ImageGenConfigRef {
+  enabled: boolean
+  /** 引用的生图配置 ID 列表（顺序即优先级，第一个为默认） */
+  configIds: string[]
+  /** @deprecated 旧的单配置字段，仅用于读取历史数据 */
+  configId?: string | null
+}
+
 export interface MamboAgentParameters {
   include_general_purpose: boolean
+  /** task 断点续连的最大链深度（1 次初始执行 + N 次续连），默认 3 */
+  max_continue_attempts?: number
   enable_planning: boolean
   enable_memory: boolean
   enable_summarization: boolean
@@ -62,6 +88,8 @@ export interface MamboAgentParameters {
   multimodal_describer?: MultimodalDescriberConfig | null
   version_control?: VersionControlConfig | null
   goal_loop?: GoalLoopConfig | null
+  tail_tool?: TailToolConfig | null
+  image_gen?: ImageGenConfigRef | null
   mcp_direct_tool_threshold: number
 }
 

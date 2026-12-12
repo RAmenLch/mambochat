@@ -33,7 +33,7 @@
         <div class="card-desc" v-if="item.description">{{ item.description }}</div>
 
         <div class="card-meta">
-          <span class="meta-tag" :class="'tag-' + item.transportType">{{ item.transportType.toUpperCase() }}</span>
+          <span class="meta-tag" :class="'tag-' + item.transportType">{{ transportLabel(item.transportType) }}</span>
           <div class="health-badge" :class="getStatusClass(item.last_status)">
             <span class="health-dot"></span>
             <span class="health-text">{{ getStatusText(item.last_status) }}</span>
@@ -59,6 +59,9 @@
         </div>
 
         <div class="card-footer">
+          <button class="card-action-btn" @click="openToolSheet(item)">
+            {{ t('settings.mcp.toolDrawer.title') }}
+          </button>
           <button class="card-action-btn" :disabled="item.isSystem" @click="handleEdit(item)">
             {{ t('common.action.edit') }}
           </button>
@@ -82,6 +85,13 @@
       :initial-data="editingMcp"
       :is-submitting="isSubmitting"
       @save="handleSave"
+    />
+
+    <!-- Bottom Sheet: 工具级管理 -->
+    <MobileMcpToolSheet
+      v-model:visible="toolSheetVisible"
+      :server-id="toolSheetServerId"
+      :server-name="toolSheetServerName"
     />
 
     <!-- Bottom Sheet: 错误详情 -->
@@ -122,9 +132,10 @@ import { Plus, Refresh, WarningFilled, ArrowRight, Loading, Close } from '@eleme
 import { useMcpStore } from '@/stores/mcpStore';
 import type { McpServer, McpCreateRequest, McpHealthStatus } from '@/api/types';
 import MobileMcpFormDialog from './dialogs/MobileMcpFormDialog.vue';
+import MobileMcpToolSheet from './dialogs/MobileMcpToolSheet.vue';
 import { useI18n } from 'vue-i18n';
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const mcpStore = useMcpStore();
 const { availableServices } = storeToRefs(mcpStore);
 
@@ -135,6 +146,17 @@ const editingMcp = ref<McpServer | null>(null);
 const testingRowIds = reactive(new Set<string>());
 const errorDialogVisible = ref(false);
 const currentErrorMcp = ref<McpServer | null>(null);
+
+// 工具级管理面板（系统内置服务也允许查看工具，仅禁止编辑服务本身）
+const toolSheetVisible = ref(false);
+const toolSheetServerId = ref<string | null>(null);
+const toolSheetServerName = ref('');
+
+const openToolSheet = (row: McpServer) => {
+  toolSheetServerId.value = row.id;
+  toolSheetServerName.value = row.name;
+  toolSheetVisible.value = true;
+};
 
 onMounted(async () => { isLoading.value = true; await mcpStore.fetchAvailableServices(); isLoading.value = false; });
 
@@ -181,9 +203,11 @@ const getStatusClass = (s: McpHealthStatus) => (s ? statusClassMap[s] : '') || '
 const statusTextMap: Record<string, string> = { healthy: t('chat.toolbar.mcpStatus.healthy'), unhealthy: t('chat.toolbar.mcpStatus.unhealthy') };
 const getStatusText = (s: McpHealthStatus) => (s ? statusTextMap[s] : '') || t('chat.toolbar.mcpStatus.unknown');
 
-const formatTime = (iso: string) => {
-  if (!iso) return '-';
-  return new Date(iso).toLocaleString(t('locale') === 'en' ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+/** 传输类型展示名：streamable_http 显示为 HTTP，避免出现 STREAMABLE_HTTP */
+const transportLabel = (type: string) => (type === 'streamable_http' ? 'HTTP' : type.toUpperCase());
+
+const formatTime = (iso: string) => {  if (!iso) return '-';
+  return new Date(iso).toLocaleString(locale.value === 'en' ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 };
 </script>
 

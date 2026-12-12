@@ -21,7 +21,12 @@ import type {
   AskUserAnswerRequest,
   ChatDuplicateRequest,
   ChatArchiveRequest,
+  ChatStatusResponse,
   ImportChatReport,
+  ImageRunRerunRequest,
+  ImageRunRerunResponse,
+  PendingFileFetchResponse,
+  PendingFileFetchBatchResponse,
 } from './types';
 
 /**
@@ -57,9 +62,25 @@ export const createChat = (chatData: ChatCreate): Promise<Chat> => {
 
 /**
  * 获取单个会话及其所有消息
+ * @param chatId 会话ID
+ * @param markRead 是否推进已读水位（仅用户主动打开会话时为 true）
  */
-export const getChatWithMessages = (chatId: string): Promise<ChatWithMessages> => {
-  return apiClient.get(`/chats/${chatId}/messages`)
+export const getChatWithMessages = (chatId: string, markRead = false): Promise<ChatWithMessages> => {
+  return apiClient.get(`/chats/${chatId}/messages`, { params: { mark_read: markRead } })
+};
+
+/**
+ * 批量查询会话实时状态（生成中 / 待审核 / 未读）
+ */
+export const getChatStatuses = (chatIds: string[]): Promise<ChatStatusResponse> => {
+  return apiClient.post('/chats/status', { chat_ids: chatIds });
+};
+
+/**
+ * 推进会话已读水位（清除未读徽标）
+ */
+export const touchChatRead = (chatId: string): Promise<void> => {
+  return apiClient.post(`/chats/${chatId}/touch`);
 };
 
 /**
@@ -134,6 +155,42 @@ export const updateMessageAndRegenerate = (messageId: string, data: MessageUpdat
  */
 export const updateSubMessage = (subMessageId: string, data: SubMessageUpdate): Promise<SubMessage> => {
   return apiClient.put(`/sub-messages/${subMessageId}`, data)
+};
+
+/**
+ * 对图片子消息重新生成（调参重跑）。
+ * 服务端只会追加"生成记录 + 图片"两类子消息，二者都不参与上下文。
+ * @param subMessageId 目标图片子消息ID
+ * @param data 覆盖参数，留空则沿用该插槽上一次生成的取值
+ */
+export const rerunImageRun = (
+  subMessageId: string,
+  data: ImageRunRerunRequest,
+): Promise<ImageRunRerunResponse> => {
+  return apiClient.post(`/image-runs/${subMessageId}/rerun`, data)
+};
+
+/**
+ * 手动获取一条等待超时的待生成文件（查任务 → 下载 → 入库）。
+ * 任务仍在生成时返回 status='running'，不会改变子消息状态。
+ * @param subMessageId 待生成文件子消息ID
+ */
+export const fetchPendingFile = (
+  subMessageId: string,
+): Promise<PendingFileFetchResponse> => {
+  return apiClient.post(`/pending-files/${subMessageId}/fetch`)
+};
+
+/**
+ * 批量获取等待超时 / 尚未落盘的待生成文件（查任务 → 下载 → 逐条入库）。
+ * 同一次生图的多个槽位一次传完，服务端只驱动一次下载，逐条返回结果；
+ * 任务仍在生成时对应条目返回 status='running'，不会改变子消息状态。
+ * @param subMessageIds 待生成文件子消息ID列表
+ */
+export const fetchPendingFiles = (
+  subMessageIds: string[],
+): Promise<PendingFileFetchBatchResponse> => {
+  return apiClient.post('/pending-files/fetch', { sub_message_ids: subMessageIds })
 };
 
 /**

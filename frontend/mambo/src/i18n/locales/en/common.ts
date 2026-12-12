@@ -2,11 +2,16 @@ export default {
   test: 'Test Text',
   noData: 'No Data',
   none: 'None',
+  state: {
+    on: 'On',
+    off: 'Off',
+  },
   status: {
     enabled: 'Enabled',
     disabled: 'Disabled',
     searching: 'Searching...',
     loading: 'Loading...',
+    saving: 'Saving...',
     noData: 'No Data',
     connectionFailed: 'Connection Failed',
     unspecified: 'Unspecified',
@@ -60,6 +65,8 @@ export default {
     confirmDelete: 'Are you sure you want to delete?',
     createFailed: 'Creation failed',
     noData: 'No Data',
+    noDescription: 'No description',
+    selectSameLevelOnly: 'Only items at the same level can be selected',
   },
   error: {
     unknown: 'An unknown error occurred',
